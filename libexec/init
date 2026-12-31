@@ -25,7 +25,9 @@ def forward(number, _):
     # signal in case it came too early, but the child must get it only once.
     if number != signal.SIGINT and number not in sent:
         sent.add(number)
-        os.kill(child, number)
+        # It can have ended just now.
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(child, number)
 
 
 # First of all: the kernel ignores signals that process 1 does not handle.
