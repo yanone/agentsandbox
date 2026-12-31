@@ -108,7 +108,7 @@ box run myproject claude
 | Claude Code | `@claude` | `box run myproject claude`, then `/login` |
 | Codex | `@codex` | `box run myproject codex login --device-auth` |
 | Antigravity | `@antigravity` | `box run myproject agy` |
-| OpenCode | `@opencode` and your model provider, such as `openrouter.ai` | `box run myproject opencode auth login` |
+| OpenCode | `@opencode`, enough for OpenCode’s own models. For others also their provider, such as `openrouter.ai` | `box run myproject opencode auth login` |
 
 **OpenCode** isn’t part of the install script: `sudo npm install -g opencode-ai` and `sudo dnf install ripgrep`, which it would otherwise download from GitHub. Its settings can be the same in all boxes. Start it once outside a box first, so that it creates its settings folder:
 

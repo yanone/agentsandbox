@@ -1,3 +1,4 @@
-# OpenCode: only its list of models. Allow your model provider yourself, for
-# example openrouter.ai. OpenCode's own models (Zen) need opencode.ai.
+# OpenCode: its list of models, and its own models (Zen). For models from
+# another provider also allow that provider, for example openrouter.ai.
 models.opencode.ai
+opencode.ai
