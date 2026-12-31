@@ -17,13 +17,14 @@ if [ -e /usr/local/bin/box ] && ! grep -qs /etc/agentsandbox /usr/local/bin/box;
     echo "Another program is already installed as /usr/local/bin/box. Remove or rename it first." >&2; exit 1
 fi
 install -D -m 755 bin/box /usr/local/bin/box
-install -D -m 755 -t /usr/local/libexec/agentsandbox libexec/gate libexec/init libexec/probe
+install -D -m 755 -t /usr/local/libexec/agentsandbox libexec/forward libexec/gate libexec/init libexec/probe
 install -D -m 644 -t /usr/local/share/agentsandbox/presets share/presets/*
 install -D -m 644 -t /etc/systemd/system systemd/*
 if command -v restorecon >/dev/null; then
     restorecon -R /usr/local/bin/box /usr/local/libexec/agentsandbox /usr/local/share/agentsandbox /etc/systemd/system
 fi
+/usr/local/bin/box _update
 systemctl daemon-reload
-# Running website filters would otherwise stay on the old version.
-systemctl try-restart 'agentsandbox-gate@*.service'
+# These would otherwise stay on the old version.
+systemctl try-restart 'agentsandbox-gate@*.service' 'agentsandbox-fwd-*.service'
 echo 'Installed the command “box”. Try: box create myproject'

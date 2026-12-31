@@ -73,6 +73,18 @@ box start website npm run dev            # keep this running, also after a reboo
 
 The dev server is now at `http://website.localhost:3000`. `box output website` shows what it prints, `box stop website` ends it, and `box start website` starts it again. For something that only needs to run once in the background, use `box run website --background COMMAND`.
 
+## Getting files out of a box
+
+Files in a granted folder are already on your computer, in the same place. Files in the box’s home (`/home/agent`) can be copied out:
+
+```sh
+box run website cp /home/agent/report.pdf ~/Code/website/         # into a granted folder
+box run website cat /home/agent/report.pdf > ~/Downloads/report.pdf    # to anywhere
+sudo ls -la /var/lib/agentsandbox/website/home                    # the box’s home, seen from outside
+```
+
+Write `/home/agent`, not `~`, which your terminal would replace with your own home. Files in the box’s `/tmp` are gone when the command that wrote them ends.
+
 ## Sharing settings between boxes
 
 If a program keeps its settings in a folder of its own, you can link that folder into your boxes instead of setting up each one:
@@ -302,7 +314,7 @@ tests/run.sh                               # all, about 2 minutes, needs Docker 
 tests/run.sh files|net|life|cmds|link|reboot    # one suite
 ```
 
-They run on Fedora 45 in a privileged container. Not covered there: SELinux, a graphical desktop, and agents that are logged in. Run `box check` on the real computer.
+They run on Fedora 45 in a privileged container, where SELinux is off. Before a release, also run `tests/suite.sh` in a virtual machine with SELinux on: some bugs only show there. Not covered: a graphical desktop, and agents that are logged in. Run `box check` on the real computer.
 
 ## How is this different from SELinux?
 

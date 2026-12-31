@@ -287,6 +287,12 @@ cmds() {
     ok "a leading -- is fine too" ab run two -- true
     ok "exit code comes back" bash -c 'ab run two sh -c "exit 7"; [ $? = 7 ]'
     ok "input and output can be piped" bash -c '[ "$(echo abc | ab run two tr a-c A-C)" = ABC ]'
+    ok "output can go to a file" bash -c 'me bash -c "box run two seq 100000 >~/out" && me bash -c "seq 100000 | cmp - ~/out"'
+    ok "input can come from a file" bash -c '[ "$(me bash -c "box run two md5sum <~/out")" = "$(md5sum </home/tester/out)" ]'
+    ok "errors can go to a file" bash -c 'me bash -c "box run two ls /nope 2>~/err"; [ $? = 2 ] && grep nope /home/tester/err'
+    ok "both in one file stay in order" bash -c 'me bash -c "box run two sh -c \"echo 1; echo 2 >&2; echo 3\" >~/both 2>&1" && [ "$(xargs </home/tester/both)" = "1 2 3" ]'
+    ok "output can be added to a file" bash -c 'me bash -c "box run two echo 4 >>~/both" && [ "$(xargs </home/tester/both)" = "1 2 3 4" ]'
+    ok "a command that ignores its input file ends" timeout 20 bash -c 'me bash -c "box run two true <~/out"'
     ok "errors stay separate" bash -c '[ -z "$(ab run two sh -c "echo e >&2" 2>/dev/null)" ]'
     ok "a missing program is explained" bash -c 'ab run two nosuchthing 2>&1 | grep "cannot run nosuchthing"'
     ok "exit code 127 for it" bash -c 'ab run two nosuchthing 2>/dev/null; [ $? = 127 ]'

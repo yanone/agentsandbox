@@ -1,0 +1,6 @@
+#!/bin/bash
+# Copyright 2026 Yanone
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Leads a port of this computer into a box. Fedora's SELinux rules allow
+# systemd-socket-proxyd no ports if systemd starts it directly.
+exec /usr/lib/systemd/systemd-socket-proxyd "$@"

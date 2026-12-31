@@ -439,7 +439,7 @@ Description=agentsandbox {n}: port {port}
 Requires=agentsandbox-prep@{n}.service
 After=agentsandbox-prep@{n}.service
 [Service]
-ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:{port}
+ExecStart={LIBEXEC}/forward 127.0.0.1:{port}
 NetworkNamespacePath=/run/netns/agentsandbox-{n}
 DynamicUser=yes
 ProtectSystem=strict
@@ -526,6 +526,48 @@ def sandbox_props(name):
     return props
 
 
+class Files:
+    """`box run … > file`: SELinux does not let systemd, which starts the
+    command, use files in a home folder. So systemd gets pipes, and `cat`
+    moves the data between them and the files."""
+
+    def __init__(self, fds):
+        self.ends, self.cats, self.use, known = [], [], {}, []
+        for fd in fds:
+            with contextlib.suppress(OSError):
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                same = next((e for f, e in known if fd and os.path.samestat(f, st)), None)
+                if same is not None:  # As in `> file 2>&1`: one pipe keeps the order.
+                    self.use[fd] = same
+                    continue
+                r, w = os.pipe()
+                mine, theirs = (w, r) if fd == 0 else (r, w)
+                # In a session of its own, so that Ctrl-C does not cut off the last output.
+                self.cats.append((fd, subprocess.Popen(["cat"], stdin=0 if fd == 0 else mine, start_new_session=True,
+                                                       stdout=mine if fd == 0 else fd)))
+                os.close(mine)
+                self.ends.append(theirs)
+                self.use[fd] = theirs
+                if fd:
+                    known.append((st, theirs))
+
+    def passed_on(self):
+        while self.ends:
+            os.close(self.ends.pop())
+
+    def finish(self):
+        """Waits for the last output. False if it could not be written."""
+        self.passed_on()
+        ok = True
+        for fd, cat in self.cats:
+            if fd == 0:
+                cat.terminate()
+            ok = (cat.wait() == 0 or fd == 0) and ok
+        return ok
+
+
 def in_box(name, cmd, folder=BOX_HOME, tty=False, capture=False, job=None):
     """Runs a command in the box and waits for it, or with a job ID leaves it
     running in the background."""
@@ -553,8 +595,10 @@ def in_box(name, cmd, folder=BOX_HOME, tty=False, capture=False, job=None):
         raise SystemExit(128 + number)
     for s in ends:
         signal.signal(s, quit_early)
-    done, p = False, None
+    done, p, files = False, None, Files([])
     try:
+        if job is None and not tty:
+            files = Files([0, 2] if capture else [0, 1, 2])
         with lock(fcntl.LOCK_SH):
             c = load_usable(name)
             ctl("start", f"agentsandbox-prep@{name}.service", f"agentsandbox-gate@{name}.socket")
@@ -563,7 +607,9 @@ def in_box(name, cmd, folder=BOX_HOME, tty=False, capture=False, job=None):
                       file=sys.stderr)
             starting = True
             p = subprocess.Popen([*args, "--", f"{LIBEXEC}/init", folder, *cmd], text=True,
-                                 stdout=subprocess.PIPE if capture else None)
+                                 stdin=files.use.get(0), stderr=files.use.get(2),
+                                 stdout=subprocess.PIPE if capture else files.use.get(1))
+            files.passed_on()
             starting = False
             if early:
                 quit_early(early, None)
@@ -572,7 +618,7 @@ def in_box(name, cmd, folder=BOX_HOME, tty=False, capture=False, job=None):
                 time.sleep(0.02)
         out = p.communicate()[0]
         done = True
-        return subprocess.CompletedProcess(cmd, p.returncode, out)
+        return subprocess.CompletedProcess(cmd, p.returncode if files.finish() else p.returncode or 1, out)
     finally:
         # Ctrl-C or a closed window must not leave the command running.
         if not done:
@@ -580,6 +626,7 @@ def in_box(name, cmd, folder=BOX_HOME, tty=False, capture=False, job=None):
                 p.terminate()
                 p.wait()
             end(name, unit)
+            files.finish()
 
 
 def current_folder(c):
@@ -1097,6 +1144,13 @@ def cmd_up(a):
             print(f"Skipped a folder: {e}", file=sys.stderr)
 
 
+def cmd_update(_):
+    """Called by install.sh: writes the units of all ports again."""
+    for c in boxes():
+        for p in c["ports"]:
+            forward_units(c, p)
+
+
 def cmd_down(a):
     c = load(a.name)
     for g in c["grants"] + c["links"]:
@@ -1147,6 +1201,7 @@ def main():
         (["--clear"], {"action": "store_true", "help": "forget everything logged so far"}), locked=False)
     add("check", cmd_check, "test from the inside what a box can reach", box, locked=False)
     add("_up", cmd_up, None, box, locked=False)
+    add("_update", cmd_update, None)
     add("_down", cmd_down, None, box, locked=False)
     a = p.parse_args()
     if os.geteuid():
