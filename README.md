@@ -12,6 +12,8 @@ You need Fedora 45 (systemd 258 or newer) and `sudo`.
 ./install.sh
 ```
 
+To update, run `git pull` and `./install.sh` again. Programs in your boxes keep running, but their open connections are cut.
+
 ## Quick start
 
 A **box** is a closed room for one project. Make one, then put things in it:

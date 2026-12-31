@@ -1,7 +1,8 @@
 #!/bin/bash
 # Copyright 2026 Yanone
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Installs agentsandbox. Run it again to update. It changes no boxes.
+# Installs agentsandbox. Run it again to update. Boxes keep
+# running, only their open connections are cut.
 set -euo pipefail
 [ "$(id -u)" = 0 ] || exec sudo -- "$(realpath "$0")" "$@"
 cd "$(dirname "$(realpath "$0")")"
@@ -23,4 +24,6 @@ if command -v restorecon >/dev/null; then
     restorecon -R /usr/local/bin/box /usr/local/libexec/agentsandbox /usr/local/share/agentsandbox /etc/systemd/system
 fi
 systemctl daemon-reload
+# Running website filters would otherwise stay on the old version.
+systemctl try-restart 'agentsandbox-gate@*.service'
 echo 'Installed the command “box”. Try: box create myproject'

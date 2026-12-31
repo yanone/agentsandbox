@@ -170,6 +170,12 @@ life() {
         p=$(systemctl show -P MainPID agentsandbox@demo); c=$(pgrep -P $p | head -1)
         for x in $p $c; do grep -q "Seccomp:.2" /proc/$x/status && grep -q "CapBnd:.0000000000000000" /proc/$x/status &&
             [ $(stat -c %U /proc/$x) = agentsandbox-demo ] && ! test -e /proc/$x/root/home/tester/private; done'
+    in_ demo "$(code https://api.anthropic.com/)" >/dev/null
+    ok "an update restarts the website filter, but not the programs" bash -c '
+        pids() { systemctl show -P MainPID "agentsandbox-gate@demo" "agentsandbox@demo" | xargs; }
+        read -r g1 p1 <<<"$(pids)"; /src/install.sh && read -r g2 p2 <<<"$(pids)"
+        echo "$g1 $p1, then $g2 $p2"; [ "$g1" != 0 ] && [ "$g2" != 0 ] && [ "$g1" != "$g2" ] && [ "$p1" = "$p2" ]'
+    ok "and websites still work" in_ demo "[ \$($(code https://api.anthropic.com/)) != 000 ]"
     # Orphans must be collected, not pile up.
     ab run demo bash -c 'for i in 1 2 3 4 5; do (setsid sleep .1 &) ; done; sleep 1; ! ps -eo stat | grep Z' >/dev/null
     ok "no zombies" test $? = 0
