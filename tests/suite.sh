@@ -37,6 +37,10 @@ setup() {
 files() {
     echo "== files"
     ok "check passes" ab check demo
+    ab run demo bash -c 'echo SHARED >/tmp/t; sleep 20' >/dev/null 2>&1 & sleep 1.5
+    no "boxes do not share /tmp" in_ two 'cat /tmp/t'
+    no "and it is not mine either" grep -s SHARED /tmp/t
+    ok "/run belongs to the system" bash -c '[ -z "$(in_ demo "find /run -writable ! -type l 2>/dev/null")" ]'
     ok "reads a granted folder" in_ demo "grep hi $P/a"
     ok "writes, and the file belongs to me" bash -c "in_ demo 'echo n >$P/new' && [ \$(stat -c %U $P/new) = tester ]"
     no "read-only folder cannot be written" in_ demo "echo x >/home/tester/ro/x"
@@ -148,6 +152,9 @@ import socket; s=socket.socket(2,2); s.settimeout(2); s.sendto(b\"x\"*20,(\"8.8.
     ab net demo open >/dev/null; ok "open mode reaches any website" in_ demo "$(code https://example.org/)"
     no "open mode still refuses private addresses" in_ demo "$(code -k https://inner.example.net/)"
     ab net demo locked >/dev/null; no "locked again" in_ demo "$(code https://example.org/)"
+    ab remove two --yes >/dev/null; ab create two >/dev/null; in_ two "$(code https://second.example.com/)" >/dev/null 2>&1
+    ab remove two --yes >/dev/null; ab create two >/dev/null
+    ok "a new box does not show the log of an old one" bash -c '[ -z "$(ab log two)" ]'
     no "refuses *.com" ab allow demo '*.com'
     no "refuses a line break in a domain" ab allow demo $'a.com\nb.com'
 
@@ -198,16 +205,22 @@ link() {
     S=/home/tester/.config/prog; I=/home/agent/.config/prog; export S I
     me bash -c 'mkdir -p ~/.config/prog/sub ~/.config/keys ~/.config/gh ~/.config/own ~/.local/share/prog ~/.ssh
         echo "{\"model\":\"one\",\"apiKey\":\"{file:~/.key}\",\"a\":\"Bearer {env:TOKEN}\"}" >~/.config/prog/conf
-        chmod 600 ~/.config/prog/conf; ln -s ~/private/p ~/.config/prog/away; ln -s conf ~/.config/prog/near
+        echo "{\"password\":\"abcdefgh12345678ZZZZ\"}" >~/.config/prog/secret; chmod 600 ~/.config/prog/secret
+        echo deep >~/.config/prog/sub/secret; chmod 600 ~/.config/prog/sub/secret; echo deep >~/.config/prog/sub/ok; ln -s ~/private/p ~/.config/prog/away; ln -s conf ~/.config/prog/near
         echo "{\"Authorization\": \"Bearer abcdefgh12345678ZZZZ\"}" >~/.config/keys/conf'
     ok "link, and links that lead out are named" bash -c 'o=$(ab link demo $S) && grep "$S/away" <<<"$o" && ! grep near <<<"$o"'
     ok "a program finds it in its own home" in_ demo 'grep one ~/.config/prog/conf'
     ok "a second box can share it" bash -c 'ab link two $S && in_ two "grep one ~/.config/prog/conf"'
     ok "changes show up" bash -c 'me sed -i s/one/changed/ $S/conf; in_ demo "grep changed ~/.config/prog/conf" && in_ two "grep changed ~/.config/prog/conf"'
     no "cannot be changed" in_ demo 'echo x >>~/.config/prog/conf'
-    no "nothing can be added" in_ demo 'echo x >~/.config/prog/new'
+    ok "private files are named, and stay hidden" bash -c 'o=$(ab link demo $S) && grep "$S/secret" <<<"$o" && grep "$S/sub/secret" <<<"$o"
+        ! in_ demo "cat ~/.config/prog/secret" && ! in_ demo "cat $S/secret" && ! in_ demo "cat $S/sub/secret" && in_ demo "cat ~/.config/prog/sub/ok"'
+    ok "also when they are written again" bash -c 'me bash -c "cd ~/.config/prog; umask 077; echo NEW >t; mv t secret"; ! in_ demo "grep NEW $S/secret"'
+    ok "and they were readable for me" me grep NEW $S/secret
+    ok "the box can add files of its own" bash -c 'in_ demo "echo own >~/.config/prog/secret; echo x >~/.config/prog/new" && ! ls $S/new && me grep NEW $S/secret'
+    ok "new files of mine show up with the next command" bash -c 'me touch $S/later; in_ demo "ls ~/.config/prog/later"; r=$?; me rm $S/later; ! in_ demo "ls ~/.config/prog/ | grep later" && exit $r'
     no "nor by its other name" in_ demo "echo x >$S/new"
-    no "nor deleted" in_ demo 'rm -f ~/.config/prog/near'
+    no "nor deleted" in_ demo "rm -f $S/near"
     no "nor its permissions" in_ demo 'chmod 777 ~/.config/prog/conf'
     ok "the rest of .config belongs to the box" in_ demo 'echo x >~/.config/mine'
     no "a link out of it leads nowhere" in_ demo 'cat ~/.config/prog/away'
@@ -215,8 +228,8 @@ link() {
     ok "check passes" ab check demo
     ok "list shows it" bash -c 'ab list | grep "link     ~/.config/prog (read only)"'
     ok "linking twice is fine" ab link demo $S
-    in_ demo 'rm ~/.config/prog'
-    ok "and repairs a link the box deleted" bash -c 'ab link demo $S; in_ demo "cat ~/.config/prog/conf"'
+    in_ demo 'rm -r ~/.config/prog; echo box >~/.config/prog.txt'
+    ok "and repairs a link the box deleted" in_ demo "cat ~/.config/prog/conf"
 
     ok "keys are found, but not shown" bash -c 'o=$(ab link demo /home/tester/.config/keys 2>&1); [ $? = 1 ] && grep "keys/conf, line 1" <<<"$o" && ! grep abcdefgh <<<"$o"'
     no "and stay out of the box" in_ demo 'ls ~/.config/keys/ || ls /home/tester/.config/keys'
@@ -236,6 +249,10 @@ link() {
     ok "a replaced folder is noticed" bash -c 'me mv $S $S.old; me mkdir $S; ab link demo $S 2>&1 | grep "First: box unlink"; r=$?; me rmdir $S; me mv $S.old $S; exit $r'
     ok "a folder missing at the start can be linked again" bash -c 'ab stop two; systemctl stop agentsandbox-prep@two; me mv $S $S.old
         ab run two true; me mv $S.old $S; ab link two $S && in_ two "cat ~/.config/prog/conf"'
+    me bash -c 'mkdir -p ~/.config/closed; chmod 700 ~/.config/closed'
+    ok "explains a folder that only I may open" bash -c 'ab link demo /home/tester/.config/closed 2>&1 | grep "chmod o+rx"'
+    me bash -c 'mkdir -p ~/.config/part/sub; chmod 711 ~/.config/part/sub; echo x >~/.config/part/sub/auth.json'
+    ok "looks into folders that only hide their list" bash -c 'ab link demo /home/tester/.config/part 2>&1 | grep "sub/auth.json"'
     no "refuses a file" ab link demo $S/conf
     no "refuses a folder inside a linked one" ab link demo $S/sub
     no "refuses a folder that a box may change" ab link two $P/sub
@@ -245,9 +262,11 @@ link() {
         me ln -sfn /home/tester/dot/a /home/tester/.config/a; ab link demo /home/tester/.config/a && in_ demo "ls ~/.config/a/f" &&
         ab unlink demo /home/tester/.config/a && ! in_ demo "ls -d ~/.config/a"'
 
-    in_ demo 'mkdir -p ~/.config/own; echo box >~/.config/own/f'
+    in_ demo 'mkdir -p ~/.config/own; echo box >~/.config/own/f'; me bash -c 'echo mine >~/.config/own/f'
     ab link demo /home/tester/.config/own >/dev/null
-    no "the box's own folder steps aside" in_ demo 'ls ~/.config/own/f'
+    ok "the box's own version of a file steps aside" in_ demo 'grep mine ~/.config/own/f'
+    in_ demo 'cd ~/.config/own; echo other >t; mv t f'; for _ in 1 2 3 4; do ab run demo true & done; wait
+    ok "also if the box replaces the link, and several commands start" in_ demo 'grep mine ~/.config/own/f'
     ok "and comes back" bash -c 'ab unlink demo /home/tester/.config/own; in_ demo "grep box ~/.config/own/f"'
     # Full disk: the settings of the boxes are on a tiny, full one for a moment.
     ab stop demo >/dev/null; cp -a /etc/agentsandbox /tmp/conf; mount -t tmpfs -o size=64k none /etc/agentsandbox
@@ -256,6 +275,15 @@ link() {
     no "and a link that cannot be saved is undone" ab link demo /home/tester/.config/own
     ok "completely" bash -c '! grep -r config/own /proc/self/mountinfo && [ -z "$(ls /etc/agentsandbox/*.tmp 2>/dev/null)" ]'
     umount /etc/agentsandbox; systemctl stop agentsandbox-prep@demo
+    # An update must reach all boxes, even if one has broken its links.
+    ab run two sleep 556 >/dev/null 2>&1 & ab link two $S >/dev/null; in_ demo 'rm -r ~/.config/prog; ln -s /tmp ~/.config/prog'
+    umount /var/lib/agentsandbox/two/root$S; u=$(id -u tester); b=$(id -u agentsandbox-two)
+    mount --bind -o "ro,X-mount.idmap=u:$u:$b:1 g:$(id -g tester):$(id -g agentsandbox-two):1" $S /var/lib/agentsandbox/two/root$S
+    ok "before the update, private files are visible" in_ two "cat $S/secret"
+    ok "the update runs through" /src/install.sh
+    no "and hides them" in_ two "cat $S/secret"
+    no "also from programs that were running" pgrep -f 'sleep 55[6]'
+    in_ demo 'rm ~/.config/prog'
     # A box that wants the computer to write somewhere else.
     in_ demo "mv ~/.config ~/c; ln -s $P ~/.config"
     no "a prepared link in the box's home is not followed" ab link demo /home/tester/.config/own
@@ -289,6 +317,11 @@ cmds() {
     ok "input and output can be piped" bash -c '[ "$(echo abc | ab run two tr a-c A-C)" = ABC ]'
     ok "output can go to a file" bash -c 'me bash -c "box run two seq 100000 >~/out" && me bash -c "seq 100000 | cmp - ~/out"'
     ok "input can come from a file" bash -c '[ "$(me bash -c "box run two md5sum <~/out")" = "$(md5sum </home/tester/out)" ]'
+    ok "output that another program holds open does not block" timeout 60 bash -c 'ab run two python3 -c "
+import socket,time,os
+s=socket.socket(socket.AF_UNIX); s.bind(os.path.expanduser(\"~/s\")); s.listen(); c,_=s.accept(); f=socket.recv_fds(c,1,1); time.sleep(90)" >/dev/null 2>&1 & sleep 1.5
+        me bash -c "box run two python3 -c \"import socket,os; s=socket.socket(socket.AF_UNIX); s.connect(os.path.expanduser(\\\"~/s\\\")); socket.send_fds(s,[b\\\"x\\\"],[1])\" >~/held"; [ $? = 1 ]'
+    ab stop two >/dev/null
     ok "errors can go to a file" bash -c 'me bash -c "box run two ls /nope 2>~/err"; [ $? = 2 ] && grep nope /home/tester/err'
     ok "both in one file stay in order" bash -c 'me bash -c "box run two sh -c \"echo 1; echo 2 >&2; echo 3\" >~/both 2>&1" && [ "$(xargs </home/tester/both)" = "1 2 3" ]'
     ok "output can be added to a file" bash -c 'me bash -c "box run two echo 4 >>~/both" && [ "$(xargs </home/tester/both)" = "1 2 3 4" ]'

@@ -26,6 +26,7 @@ SHARE = "/usr/local/share/agentsandbox"
 LIBEXEC = "/usr/local/libexec/agentsandbox"
 GATE_IP = "198.18.0.1"
 BOX_HOME = "/home/agent"
+NOBODY = 65534
 
 # No dashes: "agentsandbox-a-b.slice" would be part of "agentsandbox-a.slice".
 NAME_RE = re.compile(r"^[a-z][a-z0-9]{0,15}$")
@@ -229,8 +230,10 @@ def mount_grant(c, g):
     try:
         if os.fstat(fd).st_uid != c["owner_uid"]:
             raise Fail(f"{g['path']} does not belong to you.")
-        opts = (f"{g['mode']},nosuid,nodev,X-mount.idmap=u:{c['owner_uid']}:{u.pw_uid}:1 "
-                f"g:{c['owner_gid']}:{u.pw_gid}:1")
+        # Granted files seem to belong to the box, linked ones to nobody. So of
+        # those the kernel shows only what every user of this computer may read.
+        uid, gid = (NOBODY, NOBODY) if "at" in g else (u.pw_uid, u.pw_gid)
+        opts = f"{g['mode']},nosuid,nodev,X-mount.idmap=u:{c['owner_uid']}:{uid}:1 g:{c['owner_gid']}:{gid}:1"
         run("mount", "--no-canonicalize", "--bind", "-o", opts, f"/proc/self/fd/{fd}", target, pass_fds=(fd,))
     finally:
         os.close(fd)
@@ -273,9 +276,10 @@ def check_grant(c, path):
 
 
 # --- linked settings folders ----------------------------------------------
-# A linked folder is mounted read-only under its own path, like a grant. A
-# link in the box's home leads there. The box may break that link, which
-# harms nobody else, but it cannot change what it leads to.
+# A linked folder is mounted read-only under its own path, like a grant. In the
+# box's home is a real folder, with a link for everything in the linked one.
+# So programs can add files of their own next to them. The box may break these
+# links, which harms nobody else, but it cannot change what they lead to.
 
 def place_in_home(c, folder):
     """Where a folder is, seen from the home: ".config/opencode". """
@@ -318,18 +322,28 @@ def check_link(c, path, at):
             raise Fail(f"Overlaps with ~/{g['at']}, which is already linked. Unlink that first.")
 
 
+def public(path):
+    """Whether every user of this computer may read this file, or open what is
+    in this folder. For that, a folder does not need to be readable itself."""
+    mode = os.lstat(path).st_mode
+    return bool(stat.S_ISLNK(mode) or mode & (0o001 if stat.S_ISDIR(mode) else 0o004))
+
+
 def look_through(path):
-    """Finds what looks like a key, links that lead nowhere in a box, and
-    ways to talk to other programs. Never returns a key itself."""
-    keys, links, doors, seen = [], [], [], 0
+    """Finds what looks like a key, links that lead nowhere in a box, ways to
+    talk to other programs, and what stays hidden. Never returns a key itself."""
+    keys, links, doors, hidden, seen = [], [], [], [], 0
     for d, dirs, files in os.walk(path):
-        links += [f"{d}/{x}" for x in dirs + files if os.path.islink(f"{d}/{x}")
-                  and not inside(os.path.realpath(f"{d}/{x}"), path)]
-        for name in files:
+        for x in dirs + files:
             with contextlib.suppress(OSError):
-                mode = os.lstat(f"{d}/{name}").st_mode
-                if stat.S_ISSOCK(mode) or stat.S_ISFIFO(mode):
-                    doors.append(f"{d}/{name}")
+                mode = os.lstat(f"{d}/{x}").st_mode
+                if stat.S_ISLNK(mode) and not inside(os.path.realpath(f"{d}/{x}"), path):
+                    links.append(f"{d}/{x}")
+                elif stat.S_ISSOCK(mode) or stat.S_ISFIFO(mode):
+                    doors.append(f"{d}/{x}")
+                elif not public(f"{d}/{x}"):
+                    hidden.append(f"{d}/{x}")
+        dirs[:] = [x for x in dirs if f"{d}/{x}" not in hidden]
         parts = d[len(path):].split("/")
         if "node_modules" in parts:
             continue
@@ -337,7 +351,7 @@ def look_through(path):
             files = ["config"] if parts[-1] == ".git" and "config" in files else []
         for name in files:
             f, seen = f"{d}/{name}", seen + 1
-            if seen > 5000:
+            if seen > 5000 or f in hidden:
                 continue
             try:
                 fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -355,12 +369,12 @@ def look_through(path):
             keys += [f"{f}, line {n}" for n, line in enumerate(text.splitlines(), 1) if KEY_RE.search(line)]
     if seen > 5000:
         keys.append(f"{path}: too many files to look through all of them")
-    return keys, links, doors
+    return keys, links, doors, hidden
 
 
 def as_box_user(c, fn, at):
-    """Calls fn(folder, name) for a place in the box's home, as the box's
-    user. So a box that prepared links there gains nothing by it."""
+    """Calls fn(folder) for a folder in the box's home, as the box's user.
+    Makes the folder if needed. So a box that prepared links there gains nothing by it."""
     u = pwd.getpwnam(f"agentsandbox-{c['name']}")
     fd = os.open(f"{base(c['name'])}/home", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     r, w = os.pipe()
@@ -368,15 +382,17 @@ def as_box_user(c, fn, at):
     if not pid:
         code = 1
         try:
+            # A box with millions of files must not hold up everything else.
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+            signal.alarm(10)
             os.setgroups([])
             os.setresgid(u.pw_gid, u.pw_gid, u.pw_gid)
             os.setresuid(u.pw_uid, u.pw_uid, u.pw_uid)
-            *parents, name = at.split("/")
-            for part in parents:
+            for part in at.split("/"):
                 with contextlib.suppress(FileExistsError):
                     os.mkdir(part, 0o755, dir_fd=fd)
                 fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            fn(fd, name)
+            fn(fd)
             code = 0
         except BaseException as e:
             os.write(w, str(e).encode()[:500])
@@ -387,7 +403,7 @@ def as_box_user(c, fn, at):
     with os.fdopen(r, "rb") as f:
         text = f.read().decode(errors="replace")
     if os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]):
-        raise Fail(f"Cannot use ~/{at} in the box’s home: {printable(text)}")
+        raise Fail(f"Cannot use ~/{at} in the box’s home: {printable(text) or 'it took too long'}")
 
 
 def there(fd, name):
@@ -398,26 +414,66 @@ def there(fd, name):
     return os.readlink(name, dir_fd=fd) if stat.S_ISLNK(st.st_mode) else ""
 
 
+@contextlib.contextmanager
+def link_lock(c):
+    """Several commands can start in a box at once."""
+    with open(f"{base(c['name'])}/links.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
 def put_link(c, g):
-    def put(fd, name):
-        now = there(fd, name)
-        if now == g["path"]:
-            return
-        if now is not None:
-            if there(fd, name + ASIDE) is not None:
-                raise Fail(f"{name} and {name}{ASIDE} both exist. Delete one of them with: box shell {c['name']}")
-            os.rename(name, name + ASIDE, src_dir_fd=fd, dst_dir_fd=fd)
-        os.symlink(g["path"], name, dir_fd=fd)
-    as_box_user(c, put, g["at"])
+    """Also run before every command, because files may have come or gone."""
+    try:
+        everything = os.listdir(g["path"])
+    except OSError:
+        return  # The folder is gone. The mount says so too.
+    names = []
+    for n in everything:
+        with contextlib.suppress(OSError):  # Gone in the meantime.
+            if public(f"{g['path']}/{n}"):
+                names.append(n)
+
+    def put(fd):
+        take_old(fd, g, set(names))
+        for n in names:
+            goal, now = f"{g['path']}/{n}", there(fd, n)
+            if now == goal:
+                continue
+            if now is not None:  # Something the box has made: yours goes first.
+                aside = next((x for x in (f"{n}{ASIDE}{i or ''}" for i in range(100)) if there(fd, x) is None), None)
+                if not aside:
+                    continue
+                os.rename(n, aside, src_dir_fd=fd, dst_dir_fd=fd)
+            os.symlink(goal, n, dir_fd=fd)
+    with link_lock(c):
+        as_box_user(c, put, g["at"])
+
+
+def take_old(fd, g, keep=()):
+    for n in os.listdir(fd):
+        if n not in keep and there(fd, n) == f"{g['path']}/{n}":
+            os.unlink(n, dir_fd=fd)
+            if there(fd, n + ASIDE) is not None:
+                os.rename(n + ASIDE, n, src_dir_fd=fd, dst_dir_fd=fd)
 
 
 def take_link(c, g):
-    def take(fd, name):
-        if there(fd, name) == g["path"]:
-            os.unlink(name, dir_fd=fd)
-        if there(fd, name) is None and there(fd, name + ASIDE) is not None:
-            os.rename(name + ASIDE, name, src_dir_fd=fd, dst_dir_fd=fd)
-    as_box_user(c, take, g["at"])
+    as_box_user(c, lambda fd: take_old(fd, g), g["at"])
+    parent, _, name = g["at"].rpartition("/")
+    if parent:
+        def tidy(fd):
+            with contextlib.suppress(OSError):  # Not empty: it has files of the box.
+                os.rmdir(name, dir_fd=fd)
+        as_box_user(c, tidy, parent)
+
+
+def refresh_links(c):
+    for g in c["links"]:
+        try:
+            put_link(c, g)
+        except Fail as e:
+            print(f"box: {e}", file=sys.stderr)
 
 
 # --- units ----------------------------------------------------------------
@@ -557,14 +613,20 @@ class Files:
         while self.ends:
             os.close(self.ends.pop())
 
-    def finish(self):
-        """Waits for the last output. False if it could not be written."""
+    def finish(self, seconds=30):
+        """Waits for the last output. False if it could not be written. A
+        program can hand its output to another one in the box, which would
+        then keep the pipe open for ever."""
         self.passed_on()
         ok = True
         for fd, cat in self.cats:
             if fd == 0:
                 cat.terminate()
-            ok = (cat.wait() == 0 or fd == 0) and ok
+            try:
+                ok = (cat.wait(seconds) == 0 or fd == 0) and ok
+            except subprocess.TimeoutExpired:
+                cat.kill()
+                ok = False
         return ok
 
 
@@ -602,6 +664,7 @@ def in_box(name, cmd, folder=BOX_HOME, tty=False, capture=False, job=None):
         with lock(fcntl.LOCK_SH):
             c = load_usable(name)
             ctl("start", f"agentsandbox-prep@{name}.service", f"agentsandbox-gate@{name}.socket")
+            refresh_links(c)
             for port in open_ports(c):
                 print(f"box: port {port} is already in use on this computer, so it does not lead into the box.",
                       file=sys.stderr)
@@ -626,7 +689,7 @@ def in_box(name, cmd, folder=BOX_HOME, tty=False, capture=False, job=None):
                 p.terminate()
                 p.wait()
             end(name, unit)
-            files.finish()
+            files.finish(2)
 
 
 def current_folder(c):
@@ -676,7 +739,7 @@ def cmd_create(a):
     u = pwd.getpwnam(user)
     c = {"name": a.name, "owner_uid": owner, "owner_gid": pwd.getpwuid(owner).pw_gid, "ports": [],
          "machine_id": secrets.token_hex(16), "net": "locked", "domains": [], "grants": [], "links": [],
-         "start": None}
+         "start": None, "log_from": time.time_ns() // 1000}  # Not the log of an earlier box of this name.
     os.makedirs(VAR, 0o755, exist_ok=True)
     # Closed to everybody: granted folders are mounted below here.
     os.makedirs(base(a.name), 0o700, exist_ok=True)
@@ -737,7 +800,8 @@ def cmd_remove(a):
                 os.rmdir(f"{d}/{s}")
     if os.path.isdir(root):
         os.rmdir(root)
-    run("rm", "-rf", "--one-file-system", "--", f"{base(a.name)}/home", f"{base(a.name)}/env")
+    run("rm", "-rf", "--one-file-system", "--", f"{base(a.name)}/home", f"{base(a.name)}/env",
+        f"{base(a.name)}/links.lock")
     if os.path.isdir(base(a.name)):
         os.rmdir(base(a.name))
     os.unlink(f"{ETC}/{a.name}.json")
@@ -834,7 +898,7 @@ def cmd_link(a):
     target = f"{base(a.name)}/root{path}"
     if mounts_below(target) and not os.path.samestat(now, os.stat(target)):
         raise Fail(f"The box still has the folder that was at {path} before. First: box unlink {a.name} {path}")
-    keys, links, doors = look_through(path)
+    keys, links, doors, hidden = look_through(path)
     no = f"This folder is already linked. To stop that: box unlink {a.name} {path}\n" if old else "Not linked. "
     if doors:
         raise Fail(no + "These let a box talk to programs outside, even if it can only read them:\n  " +
@@ -842,7 +906,10 @@ def cmd_link(a):
     if keys and not a.yes:
         raise Fail(no + "This looks like keys or passwords, which every program in the box could read:\n  " +
                    "\n  ".join(map(printable, keys[:20])) + (f"\n  … and {len(keys) - 20} more" if keys[20:] else "") +
-                   "\nMove them out of this folder. If they are harmless, add --yes.")
+                   "\nPrograms sometimes create such passwords by themselves. To hide a file from all boxes, make it "
+                   "private: chmod 600 FILE\nIf they are harmless, add --yes.")
+    if not now.st_mode & 0o005 == 0o005:
+        raise Fail(f"{no}Only you may open this folder. To let boxes read it: chmod o+rx {shlex.quote(path)}")
     try:
         # Also if it is already linked: this repairs a link the box has lost.
         put_link(c, g)
@@ -862,6 +929,9 @@ def cmd_link(a):
     where = "" if path.endswith("/" + at) else f" ({path})"
     print(f"Box “{a.name}” can now read ~/{at}{where}, at the same place in its own home. "
           "Your later changes show up there too.")
+    if hidden:
+        print("Hidden from the box, because only you may read them:\n  " +
+              "\n  ".join(map(printable, hidden[:20])) + (f"\n  … and {len(hidden) - 20} more" if hidden[20:] else ""))
     if links:
         print("These links lead out of the folder, so they do not work in the box:\n  " +
               "\n  ".join(map(printable, links[:20])))
@@ -979,6 +1049,7 @@ def cmd_start(a):
             end(a.name, unit)
         save(c)
         write_start(c)
+    refresh_links(c)
     ctl("enable", unit)
     ctl("start", unit)
     print(f"Box “{a.name}” now runs {start_text(c)}, and again after every reboot.\n"
@@ -1142,11 +1213,47 @@ def cmd_up(a):
             mount_grant(c, g)
         except Fail as e:
             print(f"Skipped a folder: {e}", file=sys.stderr)
+    refresh_links(c)
+
+
+def update_links(c):
+    """Until December 2026, linked folders showed private files too, and were
+    a single link in the box's home."""
+    n = c["name"]
+    old = [g for g in c["links"] for t in [f"{base(n)}/root{g['path']}"]
+           if mounts_below(t) and os.stat(t).st_uid != NOBODY]
+    if old:
+        # Running programs would keep what they have open.
+        was_running = active(f"agentsandbox@{n}.service")
+        stop_box(n)
+        for g in old:
+            unmount_grant(c, g)
+        for g in old:
+            try:
+                mount_grant(c, g)
+            except Fail as e:
+                print(f"box: skipped a folder of “{n}”: {e}", file=sys.stderr)
+        print(f"Restarted box “{n}”, because its linked folders now hide private files.")
+    for g in c["links"]:
+        name = g["at"].rpartition("/")[2]
+
+        def tidy(fd):
+            if there(fd, name) == g["path"]:
+                os.unlink(name, dir_fd=fd)
+                if there(fd, name + ASIDE) is not None:
+                    os.rename(name + ASIDE, name, src_dir_fd=fd, dst_dir_fd=fd)
+        as_box_user(c, tidy, g["at"].rpartition("/")[0] or ".")
+    if old:
+        restart_if(was_running, n)
 
 
 def cmd_update(_):
-    """Called by install.sh: writes the units of all ports again."""
+    """Called by install.sh: brings all boxes up to the new version."""
     for c in boxes():
+        try:
+            update_links(c)
+        except (Fail, OSError) as e:  # One broken box must not keep the others from the update.
+            print(f"box: “{c['name']}” could not be updated: {e}", file=sys.stderr)
         for p in c["ports"]:
             forward_units(c, p)
 

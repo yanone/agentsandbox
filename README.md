@@ -62,6 +62,8 @@ Only here for T3 Code and coding agents? Go to the [complete setup](#complete-se
 
 Programs also keep their logins and settings in the box’s home folder. So you log in once per box. Settings can be [shared](#sharing-settings-between-boxes).
 
+In a loop such as `while read …; do box run …; done < list`, add `< /dev/null` to `box run`, as with `ssh`. Otherwise it reads the rest of the list.
+
 **What doesn’t work in a box:** `sudo`, programs with windows, Docker and Podman, and internet connections other than HTTPS. Use Git over HTTPS, not SSH.
 
 ## Programs that keep running
@@ -93,14 +95,16 @@ If a program keeps its settings in a folder of its own, you can link that folder
 box link myproject ~/.config/opencode
 ```
 
-- The program finds it at the same place in the box’s home, `~/.config/opencode`.
+- The program finds your settings at the same place in the box’s home, `~/.config/opencode`.
 - When you change your settings, all linked boxes have the change. Most programs read it when they next start.
-- It’s always read-only. So a box can’t change your settings, and any number of boxes can share a folder.
-- If the box already had a folder there, `link` renames it to `opencode.box-own`, and `unlink` brings it back.
+- A box can’t change your files, so any number of boxes can share a folder. It can add files of its own next to them, which only that box sees.
+- If the box already had a file of the same name, the box’s one is renamed to `NAME.box-own`, and `unlink` brings it back.
 
-**Everything in a linked folder can be read in the box, so it must not contain keys or passwords.** `link` stops if it finds something that looks like one, but it can’t recognise every kind, and it only looks when you run it. `--yes` links the folder anyway. Folders known for logins or chats are refused, such as `~/.ssh`, `~/.claude`, `~/.codex` and `~/.local/share`.
+**Private files stay hidden.** A box sees only files that every user of your computer may read. Programs usually make their password files private, and `link` lists those. To hide another file: `chmod 600 FILE`. To show one: `chmod 644 FILE`.
 
-This only suits programs that don’t need to write to their settings folder. Claude Code and Codex do, and keep logins and chats there too, so set those up once per box.
+**Everything else in the folder can be read in the box, so it must not contain keys or passwords.** `link` stops if it finds something that looks like one, but it can’t recognise every kind, and it only looks when you run it. `--yes` links the folder anyway. Folders known for logins or chats are refused, such as `~/.ssh`, `~/.claude`, `~/.codex` and `~/.local/share`.
+
+This doesn’t suit programs that change their settings files while they run, or keep logins and chats next to them, such as Claude Code and Codex. Set those up once per box.
 
 ## Example: coding agents
 
@@ -122,7 +126,7 @@ box run myproject claude
 | Antigravity | `@antigravity` | `box run myproject agy` |
 | OpenCode | `@opencode`, enough for OpenCode’s own models. For others also their provider, such as `openrouter.ai` | `box run myproject opencode auth login` |
 
-**OpenCode** isn’t part of the install script: `sudo npm install -g opencode-ai` and `sudo dnf install ripgrep`, which it would otherwise download from GitHub. Its settings can be the same in all boxes. Start it once outside a box first, so that it creates its settings folder:
+**OpenCode** isn’t part of the install script: `sudo npm install -g @opencode/cli` and `sudo dnf install ripgrep`, which it may otherwise download from GitHub. Its settings can be the same in all boxes. Start it once outside a box first, so that it creates its settings folder:
 
 ```sh
 box allow myproject @opencode openrouter.ai
@@ -136,7 +140,7 @@ If a key is in `opencode.json`, for example for an MCP server, replace it with `
 box run myproject sh -c 'cat > ~/.my-key'    # paste the key, then Enter and Ctrl-D
 ```
 
-MCP servers and plugins must also be installed where the box can see them, and need their websites allowed. Tested with OpenCode 1.19.6.
+MCP servers and plugins must also be installed where the box can see them, and need their websites allowed. Tested with OpenCode 2.7.0 and 1.19.6, but without plugins.
 
 Codex has a sandbox of its own that can’t start in a box. Start it with `codex --sandbox danger-full-access`; the box protects you instead.
 
@@ -167,7 +171,7 @@ Everything from the examples above in order, on a fresh computer. Delete the lin
 sudo dnf install git gh nodejs nodejs-npm python3 python3-pip rust cargo ripgrep
 ./install.sh
 ./extras/install-t3.sh
-sudo npm install -g opencode-ai                        # OpenCode
+sudo npm install -g @opencode/cli                      # OpenCode
 ./extras/install-agents.sh claude codex antigravity    # optional, see below
 ```
 
@@ -271,7 +275,7 @@ Names with `@` are ready-made lists of websites, nothing more: `@claude` `@codex
               allowed websites ◀── HTTPS ─ website filter ┘
 ```
 
-**Folders are granted by mounting, not by permissions.** A box starts with an almost empty file system: the system’s programs, read-only, a few settings, and a home of its own. `grant` mounts your folder into it under the same path, also while it runs. What you haven’t granted isn’t forbidden there, it doesn’t exist. `link` does the same read-only, and puts a link to it in the box’s home.
+**Folders are granted by mounting, not by permissions.** A box starts with an almost empty file system: the system’s programs, read-only, a few settings, and a home of its own. `grant` mounts your folder into it under the same path, also while it runs. What you haven’t granted isn’t forbidden there, it doesn’t exist. `link` does the same read-only, and puts links to the files in the box’s home. There, your files seem to belong to nobody, so the kernel shows the box only those that everybody may read.
 
 **Each box is its own Unix user**, without a password or login. The mount translates ownership: inside, your files seem to belong to the box’s user; on disk they stay yours, including new files. So agentsandbox never changes permissions or owners in your projects. The user is a second wall: a program that got out of its box would still not be you, and boxes can’t touch each other.
 
