@@ -1,0 +1,11 @@
+[Unit]
+Description=agentsandbox %i: network namespace and folder grants
+# Starting and stopping a box often is fine.
+StartLimitIntervalSec=0
+RequiresMountsFor=/var/lib/agentsandbox
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/box _up %i
+ExecStop=/usr/local/bin/box _down %i

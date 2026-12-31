@@ -1,0 +1,6 @@
+# Claude Code: requests and login. Left out on purpose: mcp-proxy.anthropic.com
+# (account connectors such as mail), Datadog reporting, and update downloads.
+api.anthropic.com
+claude.ai
+claude.com
+platform.claude.com

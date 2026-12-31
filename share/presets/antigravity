@@ -1,0 +1,13 @@
+# Antigravity: requests and login, from Google's own list for firewalls:
+# https://marketplace.visualstudio.com/items?itemName=Google.google-antigravity
+# Left out: storage.googleapis.com and edgedl.me.gvt1.com (updates; anyone can
+# receive data through storage), lh3.googleusercontent.com (profile picture).
+# www.googleapis.com is needed for login, but also serves Google Drive.
+accounts.google.com
+oauth2.googleapis.com
+www.googleapis.com
+antigravity.google
+cloudcode-pa.googleapis.com
+daily-cloudcode-pa.googleapis.com
+aicode.googleapis.com
+aiplatform.googleapis.com

@@ -1,0 +1,1149 @@
+#!/usr/bin/python3 -I
+"""box: runs commands in locked rooms, one per project. See README.md."""
+import argparse
+import contextlib
+import errno
+import fcntl
+import json
+import os
+import pwd
+import re
+import secrets
+import shlex
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+ETC = "/etc/agentsandbox"
+VAR = "/var/lib/agentsandbox"
+UNITS = "/etc/systemd/system"
+SHARE = "/usr/local/share/agentsandbox"
+LIBEXEC = "/usr/local/libexec/agentsandbox"
+GATE_IP = "198.18.0.1"
+BOX_HOME = "/home/agent"
+
+# No dashes: "agentsandbox-a-b.slice" would be part of "agentsandbox-a.slice".
+NAME_RE = re.compile(r"^[a-z][a-z0-9]{0,15}$")
+DOMAIN_RE = re.compile(r"^(\*\.)?([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$")
+SYSTEM_DIRS = ("/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/opt", "/proc", "/root", "/run",
+               "/sbin", "/sys", "/tmp", "/usr", "/var")
+SYSTEM_EXCEPT = ("/run/media/", "/var/home/")
+# Hosts where anyone can store data, so allowing them opens a way out.
+LEAKY = ("github.com", "githubusercontent.com", "googleapis.com", "amazonaws.com", "gitlab.com",
+         "cloudfront.net", "workers.dev", "pages.dev", "r2.dev", "vercel.app", "npmjs.org", "pypi.org",
+         "discord.com", "slack.com", "telegram.org", "pastebin.com", "ngrok.io", "ngrok-free.app")
+
+# Folders in a home that hold logins, keys or chats, so they cannot be linked.
+PRIVATE = (".ssh", ".gnupg", ".pki", ".aws", ".azure", ".kube", ".docker", ".password-store", ".mozilla",
+           ".thunderbird", ".var", ".claude", ".codex", ".gemini", ".antigravity", ".t3", ".cache", ".local/share",
+           ".local/state", ".config/gh", ".config/gcloud", ".config/mozilla", ".config/google-chrome",
+           ".config/chromium", ".config/BraveSoftware", ".config/1Password", ".config/Bitwarden", ".config/rclone",
+           ".config/agentsandbox-browser", ".config/vivaldi", ".config/opera", ".config/microsoft-edge", ".1password",
+           ".config/Slack", ".config/discord", ".config/Signal", ".config/op", ".config/containers", ".config/systemd",
+           ".config/autostart")
+# What keys look like in settings. References such as {env:X}, {file:x} and $X are not keys.
+KEY_RE = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY|\b(gh[pousr]_|github_pat_|glpat-|sk-|xox[abprs]-|AIza|AKIA)[A-Za-z0-9_-]{12,}"
+    r"|\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{16,}"
+    r"|(key|token|secret|password|passwd|authorization)[\"']?\s*[:=]\s*[\"']?"
+    r"(?!process\.env|import\.meta|os\.environ|os\.getenv)[A-Za-z0-9._~+/=-]{16,}", re.I)
+KEY_FILE_RE = re.compile(r"^(auth\.json|\.?credentials.*|\.env(\..*)?|\.netrc|id_[a-z0-9]+|.*\.(pem|key|p12|pfx))$", re.I)
+ASIDE = ".box-own"
+
+# Placeholders some kernels add to every new network namespace. They lead nowhere.
+LO_NAMES = {"lo", "tunl0", "gre0", "gretap0", "erspan0", "ip_vti0", "ip6_vti0", "sit0", "ip6tnl0", "ip6gre0"}
+
+
+class Fail(Exception):
+    pass
+
+
+def run(*cmd, check=True, quiet=False, **kw):
+    r = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+    if check and r.returncode:
+        raise Fail(f"{shlex.join(cmd)}\n{(r.stderr or r.stdout).strip()}")
+    if r.stderr and not quiet and check:
+        print(r.stderr.strip(), file=sys.stderr)
+    return r
+
+
+def ctl(*args, **kw):
+    return run("systemctl", *args, quiet=True, **kw)
+
+
+def active(unit):
+    return ctl("is-active", unit, check=False).stdout.strip() in ("active", "activating", "reloading")
+
+
+# --- config ---------------------------------------------------------------
+
+@contextlib.contextmanager
+def lock(kind=fcntl.LOCK_EX):
+    """Commands that change a box take it alone. Starting a command in a box
+    shares it, so that a box cannot change or vanish in the middle of that."""
+    os.makedirs(ETC, 0o755, exist_ok=True)
+    with open(f"{ETC}/.lock", "w") as f:
+        fcntl.flock(f, kind)
+        yield
+
+
+def box_name(name):
+    if not NAME_RE.match(name):
+        raise Fail("A box name is 1 to 16 small letters and digits and starts with a letter.")
+    return name
+
+
+def load(name):
+    box_name(name)
+    try:
+        with open(f"{ETC}/{name}.json") as f:
+            return {"links": [], **json.load(f)}
+    except FileNotFoundError:
+        raise Fail(f"There is no box “{name}”. Create it with: box create {name}") from None
+
+
+def write(path, text, mode=0o644):
+    tmp = f"{path}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            os.fchmod(f.fileno(), mode)
+        os.replace(tmp, path)
+    except OSError:  # Such as a full disk.
+        os.unlink(tmp)
+        raise
+
+
+def save(c):
+    write(f"{ETC}/{c['name']}.json", json.dumps(c, indent=2) + "\n")
+
+
+def load_usable(name):
+    c = load(name)
+    if c.get("removing"):
+        raise Fail(f"Box “{name}” is being removed. To finish that: box remove {name} --yes")
+    return c
+
+
+def boxes():
+    names = sorted(f[:-5] for f in os.listdir(ETC) if f.endswith(".json")) if os.path.isdir(ETC) else []
+    return [load(n) for n in names]
+
+
+def base(name):
+    return f"{VAR}/{name}"
+
+
+# --- root tree ------------------------------------------------------------
+
+def build_root(c):
+    """The empty file system a box starts from. Everything in it belongs to
+    root, so the box cannot change it."""
+    name, root = c["name"], f"{base(c['name'])}/root"
+    for d in ("etc", "usr", "opt", "proc", "sys", "dev", "run", "root", "tmp", "var/tmp", "home/agent"):
+        os.makedirs(f"{root}/{d}", 0o755, exist_ok=True)
+    links = {"bin": "usr/bin", "sbin": "usr/sbin", "lib": "usr/lib", "lib64": "usr/lib64", "var/run": "../run",
+             "etc/os-release": "../usr/lib/os-release"}
+    try:
+        links["etc/localtime"] = os.readlink("/etc/localtime")
+    except OSError:
+        pass
+    for link, to in links.items():
+        if not os.path.lexists(f"{root}/{link}"):
+            os.symlink(to, f"{root}/{link}")
+    u = pwd.getpwnam(f"agentsandbox-{name}")
+    write(f"{root}/etc/passwd", "root:x:0:0:root:/root:/sbin/nologin\n"
+          f"agent:x:{u.pw_uid}:{u.pw_gid}:agent:/home/agent:/bin/bash\n"
+          "nobody:x:65534:65534:nobody:/:/sbin/nologin\n")
+    write(f"{root}/etc/group", f"root:x:0:\nagent:x:{u.pw_gid}:\nnobody:x:65534:\n")
+    write(f"{root}/etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files dns\n")
+    write(f"{root}/etc/hosts", f"127.0.0.1 localhost {name} {name}.localhost\n::1 localhost\n")
+    write(f"{root}/etc/resolv.conf", f"nameserver {GATE_IP}\noptions timeout:3 attempts:1\n")
+    write(f"{root}/etc/hostname", name + "\n")
+    write(f"{root}/etc/machine-id", c["machine_id"] + "\n")
+    write(f"{root}/etc/bashrc", f"[ -f ~/.bashrc ] && . ~/.bashrc\nPS1='[box {name}] \\w \\$ '\n")
+    write(f"{base(name)}/env", "".join(f"{k}={v}\n" for k, v in {
+        "HOME": "/home/agent", "USER": "agent", "LOGNAME": "agent", "SHELL": "/bin/bash", "LANG": "C.UTF-8",
+        "PATH": "/home/agent/.local/bin:/home/agent/.cargo/bin:/usr/local/bin:/usr/bin",
+        "AGENTSANDBOX": name,
+        # Turns off usage reports and self-updates. Other programs ignore these.
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": 1, "DISABLE_AUTOUPDATER": 1,
+        "T3CODE_TELEMETRY_ENABLED": "false", "OPENCODE_DISABLE_AUTOUPDATE": 1,
+        "NPM_CONFIG_UPDATE_NOTIFIER": "false"}.items()))
+    write_start(c)
+
+
+def write_start(c):
+    """What init runs when the box starts: a folder, then the command."""
+    write(f"{base(c['name'])}/root/etc/agentsandbox-start.json", json.dumps(c["start"]) + "\n")
+
+
+def start_text(c):
+    return printable(shlex.join(c["start"][1:]))
+
+
+def printable(text):
+    return "".join(ch if ch.isprintable() else " " for ch in text)
+
+
+# --- folders --------------------------------------------------------------
+
+def mounts_below(path):
+    want, out = os.fsencode(path), []
+    with open("/proc/self/mountinfo", "rb") as f:
+        for line in f:
+            p = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), line.split(b" ")[4])
+            if p == want or p.startswith(want + b"/"):
+                out.append(os.fsdecode(p))
+    return out
+
+
+def open_dir(path):
+    """Opens a folder without following a single symlink, so that an agent
+    cannot swap part of the path for a link to somewhere else."""
+    fd = os.open("/", os.O_PATH | os.O_DIRECTORY)
+    for part in path.strip("/").split("/"):
+        try:
+            new = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        except OSError as e:
+            raise Fail(f"Cannot open {path}: “{part}” is missing, a link, or not a folder.") from e
+        finally:
+            os.close(fd)
+        fd = new
+    return fd
+
+
+def mount_grant(c, g):
+    target = f"{base(c['name'])}/root{g['path']}"
+    if mounts_below(target):
+        return
+    os.makedirs(target, 0o755, exist_ok=True)
+    u = pwd.getpwnam(f"agentsandbox-{c['name']}")
+    fd = open_dir(g["path"])
+    try:
+        if os.fstat(fd).st_uid != c["owner_uid"]:
+            raise Fail(f"{g['path']} does not belong to you.")
+        opts = (f"{g['mode']},nosuid,nodev,X-mount.idmap=u:{c['owner_uid']}:{u.pw_uid}:1 "
+                f"g:{c['owner_gid']}:{u.pw_gid}:1")
+        run("mount", "--no-canonicalize", "--bind", "-o", opts, f"/proc/self/fd/{fd}", target, pass_fds=(fd,))
+    finally:
+        os.close(fd)
+
+
+def unmount_grant(c, g):
+    target = f"{base(c['name'])}/root{g['path']}"
+    while mounts_below(target):
+        if run("umount", target, check=False).returncode:
+            run("umount", "-l", target)
+    with contextlib.suppress(OSError):
+        os.rmdir(target)
+
+
+def inside(a, b):
+    return a == b or a.startswith(b.rstrip("/") + "/")
+
+
+def check_grant(c, path):
+    home = pwd.getpwuid(c["owner_uid"]).pw_dir
+    if inside(home, path):
+        raise Fail("That is your whole home folder. Grant single project folders instead.")
+    if inside(path, home) and path[len(home):].lstrip("/").startswith("."):
+        raise Fail("Hidden folders in your home hold logins and settings, so they cannot be granted.")
+    if any(inside(path, d) for d in SYSTEM_DIRS) and not path.startswith(SYSTEM_EXCEPT):
+        raise Fail("System folders cannot be granted.")
+    if inside(path, "/home/agent"):
+        raise Fail("/home/agent is the box’s own home.")
+    if any(ord(ch) < 32 for ch in path):
+        raise Fail("The folder name contains control characters.")
+    for other in boxes():
+        for g in other["grants"]:
+            if inside(path, g["path"]) or inside(g["path"], path):
+                if other["name"] == c["name"] and g["path"] == path:
+                    continue
+                raise Fail(f"Overlaps with {g['path']}, which box “{other['name']}” already has.")
+        for g in other["links"]:
+            if inside(path, g["path"]) or inside(g["path"], path):
+                raise Fail(f"Overlaps with {g['path']}, which is linked into box “{other['name']}”.")
+
+
+# --- linked settings folders ----------------------------------------------
+# A linked folder is mounted read-only under its own path, like a grant. A
+# link in the box's home leads there. The box may break that link, which
+# harms nobody else, but it cannot change what it leads to.
+
+def place_in_home(c, folder):
+    """Where a folder is, seen from the home: ".config/opencode". """
+    home = pwd.getpwuid(c["owner_uid"]).pw_dir
+    path = os.path.abspath(folder)
+    for h in (home, os.path.realpath(home)):
+        if inside(path, h) and path != h:
+            return path[len(h):].strip("/")
+    raise Fail("Only a folder inside your home folder can be linked, because it appears at the same place in the box’s "
+               f"home. For other folders: box grant {c['name']} FOLDER --ro")
+
+
+def check_link(c, path, at):
+    home = os.path.realpath(pwd.getpwuid(c["owner_uid"]).pw_dir)
+    if not inside(path, home) or path == home:
+        raise Fail(f"{path} is not inside your home folder.")
+    for place in (at, path[len(home):].strip("/")):
+        for d in PRIVATE:
+            if inside(place, d) or inside(d, place):
+                raise Fail(f"~/{d} can hold logins, private data or programs that start by themselves, so " +
+                           ("it cannot be linked." if place == d else f"~/{place} cannot be linked."))
+        if place == ".config" or place == ".local":
+            raise Fail("Link the folder of a single program instead.")
+    # Such a folder can also be kept elsewhere, for example in ~/dotfiles.
+    for d in PRIVATE:
+        real = os.path.realpath(f"{home}/{d}")
+        if inside(path, real) or inside(real, path):
+            raise Fail(f"{path} cannot be linked, because it is or contains your ~/{d}.")
+    if any(ord(ch) < 32 for ch in path + at):
+        raise Fail("The folder name contains control characters.")
+    # Also the path as it was typed: a box that may change a folder could have
+    # replaced something in it by a link to a private folder.
+    for other in boxes():
+        for g in other["grants"]:
+            if any(inside(p, g["path"]) or inside(g["path"], p) for p in (path, f"{home}/{at}")):
+                raise Fail(f"Overlaps with {g['path']}, which box “{other['name']}” already has.")
+    for g in c["links"]:
+        if g != {"path": path, "at": at, "mode": "ro"} and (
+                inside(path, g["path"]) or inside(g["path"], path) or inside(at, g["at"]) or inside(g["at"], at)):
+            raise Fail(f"Overlaps with ~/{g['at']}, which is already linked. Unlink that first.")
+
+
+def look_through(path):
+    """Finds what looks like a key, links that lead nowhere in a box, and
+    ways to talk to other programs. Never returns a key itself."""
+    keys, links, doors, seen = [], [], [], 0
+    for d, dirs, files in os.walk(path):
+        links += [f"{d}/{x}" for x in dirs + files if os.path.islink(f"{d}/{x}")
+                  and not inside(os.path.realpath(f"{d}/{x}"), path)]
+        for name in files:
+            with contextlib.suppress(OSError):
+                mode = os.lstat(f"{d}/{name}").st_mode
+                if stat.S_ISSOCK(mode) or stat.S_ISFIFO(mode):
+                    doors.append(f"{d}/{name}")
+        parts = d[len(path):].split("/")
+        if "node_modules" in parts:
+            continue
+        if ".git" in parts:
+            files = ["config"] if parts[-1] == ".git" and "config" in files else []
+        for name in files:
+            f, seen = f"{d}/{name}", seen + 1
+            if seen > 5000:
+                continue
+            try:
+                fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError:
+                continue
+            with os.fdopen(fd, "rb") as h:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    continue
+                if KEY_FILE_RE.match(name):
+                    keys.append(f)
+                    continue
+                text = h.read(2**23).decode(errors="replace")
+                if h.read(1):
+                    keys.append(f"{f}: too large to look through all of it")
+            keys += [f"{f}, line {n}" for n, line in enumerate(text.splitlines(), 1) if KEY_RE.search(line)]
+    if seen > 5000:
+        keys.append(f"{path}: too many files to look through all of them")
+    return keys, links, doors
+
+
+def as_box_user(c, fn, at):
+    """Calls fn(folder, name) for a place in the box's home, as the box's
+    user. So a box that prepared links there gains nothing by it."""
+    u = pwd.getpwnam(f"agentsandbox-{c['name']}")
+    fd = os.open(f"{base(c['name'])}/home", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    r, w = os.pipe()
+    pid = os.fork()
+    if not pid:
+        code = 1
+        try:
+            os.setgroups([])
+            os.setresgid(u.pw_gid, u.pw_gid, u.pw_gid)
+            os.setresuid(u.pw_uid, u.pw_uid, u.pw_uid)
+            *parents, name = at.split("/")
+            for part in parents:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o755, dir_fd=fd)
+                fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            fn(fd, name)
+            code = 0
+        except BaseException as e:
+            os.write(w, str(e).encode()[:500])
+        finally:
+            os._exit(code)
+    os.close(w)
+    os.close(fd)
+    with os.fdopen(r, "rb") as f:
+        text = f.read().decode(errors="replace")
+    if os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]):
+        raise Fail(f"Cannot use ~/{at} in the box’s home: {printable(text)}")
+
+
+def there(fd, name):
+    try:
+        st = os.lstat(name, dir_fd=fd)
+    except FileNotFoundError:
+        return None
+    return os.readlink(name, dir_fd=fd) if stat.S_ISLNK(st.st_mode) else ""
+
+
+def put_link(c, g):
+    def put(fd, name):
+        now = there(fd, name)
+        if now == g["path"]:
+            return
+        if now is not None:
+            if there(fd, name + ASIDE) is not None:
+                raise Fail(f"{name} and {name}{ASIDE} both exist. Delete one of them with: box shell {c['name']}")
+            os.rename(name, name + ASIDE, src_dir_fd=fd, dst_dir_fd=fd)
+        os.symlink(g["path"], name, dir_fd=fd)
+    as_box_user(c, put, g["at"])
+
+
+def take_link(c, g):
+    def take(fd, name):
+        if there(fd, name) == g["path"]:
+            os.unlink(name, dir_fd=fd)
+        if there(fd, name) is None and there(fd, name + ASIDE) is not None:
+            os.rename(name + ASIDE, name, src_dir_fd=fd, dst_dir_fd=fd)
+    as_box_user(c, take, g["at"])
+
+
+# --- units ----------------------------------------------------------------
+
+def forward_units(c, port):
+    """127.0.0.1:port on the computer leads to 127.0.0.1:port in the box."""
+    n = c["name"]
+    unit = f"agentsandbox-fwd-{n}-{port}"
+    write(f"{UNITS}/{unit}.socket", f"""[Unit]
+Description=agentsandbox {n}: port {port}
+StartLimitIntervalSec=0
+[Socket]
+ListenStream=127.0.0.1:{port}
+[Install]
+WantedBy=agentsandbox@{n}.service
+""")
+    write(f"{UNITS}/{unit}.service", f"""[Unit]
+Description=agentsandbox {n}: port {port}
+Requires=agentsandbox-prep@{n}.service
+After=agentsandbox-prep@{n}.service
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:{port}
+NetworkNamespacePath=/run/netns/agentsandbox-{n}
+DynamicUser=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+SystemCallFilter=@system-service
+""")
+    return unit
+
+
+def add_forward(c, port):
+    unit = forward_units(c, port)
+    ctl("daemon-reload")
+    ctl("enable", f"{unit}.socket")
+    if active(f"agentsandbox@{c['name']}.service") or commands(c["name"]):
+        try:
+            ctl("start", f"{unit}.socket")
+        except Fail:
+            drop_forward(c, port)
+            raise Fail(f"Port {port} is already in use on this computer.") from None
+
+
+def open_ports(c):
+    """Opens the box's ports on this computer. Returns those that are taken."""
+    return [p for p in c["ports"] if ctl("start", f"agentsandbox-fwd-{c['name']}-{p}.socket", check=False).returncode]
+
+
+def drop_forward(c, port):
+    unit = f"agentsandbox-fwd-{c['name']}-{port}"
+    ctl("disable", "--now", f"{unit}.socket", check=False)
+    ctl("stop", f"{unit}.service", check=False)
+    for ext in ("socket", "service"):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(f"{UNITS}/{unit}.{ext}")
+    ctl("daemon-reload")
+
+
+def commands(name):
+    """Units of everything started with `run` or `shell`."""
+    out = ctl("list-units", "--plain", "--no-legend", "--state=active,activating,deactivating",
+              f"agentsandbox-run-{name}-*.service", f"agentsandbox-job-{name}-*.service").stdout
+    return [line.split()[0] for line in out.splitlines()]
+
+
+def end(name, unit):
+    """Stops a unit of a box, or its slice. The kernel drops signals for a
+    command that is only just starting, so this repeats them. Otherwise
+    systemd would wait 15 seconds before it uses force."""
+    p = subprocess.Popen(["systemctl", "stop", unit], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    while True:
+        try:
+            _, err = p.communicate(timeout=0.4)
+            return p.returncode, err
+        except subprocess.TimeoutExpired:
+            for u in [f"agentsandbox@{name}.service", *commands(name)] if unit.endswith(".slice") else [unit]:
+                ctl("kill", "--kill-whom=main", "--signal=TERM", u, check=False)
+
+
+def stop_box(name):
+    """Stops everything in the box."""
+    end(name, f"agentsandbox@{name}.service")
+    code, err = end(name, f"agentsandbox-{name}.slice")
+    if code:
+        raise Fail(f"Box “{name}” could not be stopped: {err.strip()}")
+    ctl("stop", f"agentsandbox-fwd-{name}-*.socket", f"agentsandbox-fwd-{name}-*.service", check=False)
+
+
+def sandbox_props(name):
+    """The sandbox settings of agentsandbox@.service, for running other commands
+    in exactly the same sandbox."""
+    skip = ("Type", "ExecStart", "Restart", "RestartSec", "RestartPreventExitStatus", "OOMPolicy", "KillMode")
+    props, section = [], None
+    with open(f"{UNITS}/agentsandbox@.service") as f:
+        for line in map(str.strip, f):
+            if line.startswith("["):
+                section = line
+            elif section == "[Service]" and line and line[0] not in "#;" and line.split("=")[0] not in skip:
+                props += ["-p", line.replace("%i", name)]
+    if not any(p.startswith("RootDirectory=") for p in props):
+        raise Fail("agentsandbox@.service has no sandbox settings.")
+    return props
+
+
+def in_box(name, cmd, folder=BOX_HOME, tty=False, capture=False, job=None):
+    """Runs a command in the box and waits for it, or with a job ID leaves it
+    running in the background."""
+    how = ["--wait", "--pty" if tty else "--pipe"] if job is None else []
+    unit = (f"agentsandbox-run-{name}-{secrets.token_hex(4)}" if job is None else f"agentsandbox-job-{name}-{job}") + ".service"
+    args = ["systemd-run", "--quiet", "--collect", *how, "--expand-environment=no", f"--unit={unit}",
+            f"--description={printable(shlex.join(cmd))}",
+            "-p", f"Requires=agentsandbox-prep@{name}.service", "-p", f"After=agentsandbox-prep@{name}.service",
+            *sandbox_props(name)]
+    if tty:
+        args.append(f"--setenv=TERM={re.sub('[^A-Za-z0-9.+-]', '', os.environ.get('TERM', 'xterm'))}")
+
+    ends = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
+
+    starting, early = False, None
+
+    def quit_early(number, _):
+        nonlocal early
+        if starting:  # Wait until p is known, see below.
+            early = early or number
+            return
+        # Several signals can come at once, and none may interrupt the cleanup.
+        for s in ends:
+            signal.signal(s, signal.SIG_IGN)
+        raise SystemExit(128 + number)
+    for s in ends:
+        signal.signal(s, quit_early)
+    done, p = False, None
+    try:
+        with lock(fcntl.LOCK_SH):
+            c = load_usable(name)
+            ctl("start", f"agentsandbox-prep@{name}.service", f"agentsandbox-gate@{name}.socket")
+            for port in open_ports(c):
+                print(f"box: port {port} is already in use on this computer, so it does not lead into the box.",
+                      file=sys.stderr)
+            starting = True
+            p = subprocess.Popen([*args, "--", f"{LIBEXEC}/init", folder, *cmd], text=True,
+                                 stdout=subprocess.PIPE if capture else None)
+            starting = False
+            if early:
+                quit_early(early, None)
+            # From here on systemd knows the command, so stopping the box ends it.
+            while p.poll() is None and not active(unit):
+                time.sleep(0.02)
+        out = p.communicate()[0]
+        done = True
+        return subprocess.CompletedProcess(cmd, p.returncode, out)
+    finally:
+        # Ctrl-C or a closed window must not leave the command running.
+        if not done:
+            if p:  # First, so that it cannot start the command afterwards.
+                p.terminate()
+                p.wait()
+            end(name, unit)
+
+
+def current_folder(c):
+    """Where a command starts: here, if the box may see this folder."""
+    with contextlib.suppress(OSError):
+        here = os.getcwd()
+        if any(inside(here, g["path"]) for g in c["grants"]):
+            return here
+        if sys.stderr.isatty():
+            print(f"Note: box “{c['name']}” has no access to this folder, so this starts in the box’s own home.",
+                  file=sys.stderr)
+    return BOX_HOME
+
+
+# --- commands -------------------------------------------------------------
+
+def expand_domains(items):
+    out = []
+    for i in items:
+        if i.startswith("@"):
+            if not re.match(r"^@[a-z0-9]+$", i) or not os.path.exists(f"{SHARE}/presets/{i[1:]}"):
+                raise Fail(f"Unknown list {i}. There are: " +
+                           ", ".join("@" + p for p in sorted(os.listdir(f"{SHARE}/presets"))))
+            with open(f"{SHARE}/presets/{i[1:]}") as f:
+                out += [x.strip() for x in f if x.strip() and not x.startswith("#")]
+            continue
+        d = re.sub(r"^https?://", "", i.lower()).split("/")[0].rstrip(".")
+        if not DOMAIN_RE.match(d):
+            raise Fail(f"“{i}” is not a domain. Examples: example.com, *.example.com, @github")
+        if d.startswith("*.") and d.count(".") < 2:
+            raise Fail(f"“{d}” is too broad.")
+        out.append(d)
+    return list(dict.fromkeys(out))
+
+
+def cmd_create(a):
+    box_name(a.name)
+    owner = int(os.environ.get("SUDO_UID", 0))
+    if not owner:
+        raise Fail("Run this as yourself (it asks for sudo), not as root.")
+    if os.path.exists(f"{ETC}/{a.name}.json"):
+        raise Fail(f"Box “{a.name}” already exists.")
+    user = f"agentsandbox-{a.name}"
+    if run("getent", "passwd", user, check=False).returncode:
+        run("useradd", "--system", "--user-group", "--no-create-home", "--home-dir", "/", "--shell",
+            "/usr/sbin/nologin", user, quiet=True)
+    u = pwd.getpwnam(user)
+    c = {"name": a.name, "owner_uid": owner, "owner_gid": pwd.getpwuid(owner).pw_gid, "ports": [],
+         "machine_id": secrets.token_hex(16), "net": "locked", "domains": [], "grants": [], "links": [],
+         "start": None}
+    os.makedirs(VAR, 0o755, exist_ok=True)
+    # Closed to everybody: granted folders are mounted below here.
+    os.makedirs(base(a.name), 0o700, exist_ok=True)
+    os.chmod(base(a.name), 0o700)
+    home = f"{base(a.name)}/home"
+    os.makedirs(home, 0o700, exist_ok=True)
+    os.chown(home, u.pw_uid, u.pw_gid)
+    build_root(c)
+    save(c)
+    print(f"Created box “{a.name}”. It can see no folders and reach no websites yet. Next:\n"
+          f"  box grant {a.name} ~/path/to/project\n"
+          f"  box run {a.name} COMMAND")
+
+
+def command(a):
+    cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
+    if not cmd or not cmd[0]:
+        raise Fail("Which command? For example: box run mybox ls")
+    return cmd
+
+
+def cmd_remove(a):
+    c = load(a.name)
+    if not a.yes:
+        raise Fail("This deletes the box’s own home with its logins and chats (your project folders stay). "
+                   "Add --yes to confirm.")
+    # From now on nothing can start in the box and mount folders again.
+    c["removing"] = True
+    try:
+        save(c)
+    except OSError as e:
+        # A box must not be able to prevent this by filling the disk.
+        if e.errno not in (errno.ENOSPC, errno.EDQUOT):
+            raise
+    ctl("disable", f"agentsandbox@{a.name}.service", check=False)
+    stop_box(a.name)
+    settle(a.name)
+    for p in c["ports"]:
+        drop_forward(c, p)
+    ctl("stop", f"agentsandbox-gate@{a.name}.socket", f"agentsandbox-gate@{a.name}.service",
+        f"agentsandbox-prep@{a.name}.service")
+    for g in c["grants"] + c["links"]:
+        unmount_grant(c, g)
+    left = mounts_below(base(a.name))
+    if left:
+        raise Fail(f"Still mounted, nothing deleted: {left}")
+    # Project folders were mounted below root/. So nothing there is deleted
+    # except empty folders and what build_root and systemd put there.
+    root = f"{base(a.name)}/root"
+    for d, dirs, files in os.walk(root, topdown=False):
+        for f in files + [s for s in dirs if os.path.islink(f"{d}/{s}")]:
+            p = f"{d}/{f}"
+            if not (inside(d, f"{root}/etc") or p[len(root) + 1:] in ("bin", "sbin", "lib", "lib64", "var/run")):
+                raise Fail(f"Unexpected file, stopping: {p}")
+            os.unlink(p)
+        for s in dirs:
+            if os.path.isdir(f"{d}/{s}"):
+                os.rmdir(f"{d}/{s}")
+    if os.path.isdir(root):
+        os.rmdir(root)
+    run("rm", "-rf", "--one-file-system", "--", f"{base(a.name)}/home", f"{base(a.name)}/env")
+    if os.path.isdir(base(a.name)):
+        os.rmdir(base(a.name))
+    os.unlink(f"{ETC}/{a.name}.json")
+    run("userdel", f"agentsandbox-{a.name}", quiet=True)
+    print(f"Removed box “{a.name}”.")
+
+
+def settle(name):
+    """If the box is starting right now, waits until its folders are mounted,
+    so that they can be unmounted for good."""
+    if active(f"agentsandbox-prep@{name}.service"):
+        ctl("start", f"agentsandbox-prep@{name}.service", check=False)
+
+
+def cmd_grant(a):
+    c = load_usable(a.name)
+    path = os.path.realpath(a.folder)
+    if path != os.path.abspath(a.folder):
+        print(f"Note: this is a link, granting {path}")
+    check_grant(c, path)
+    g = {"path": path, "mode": "ro" if a.ro else "rw"}
+    old = next((x for x in c["grants"] if x["path"] == path), None)
+    if old == g:
+        print("Already granted.")
+        return
+    os.close(open_dir(path))
+    if old:
+        revoke(c, old)
+    if active(f"agentsandbox-prep@{a.name}.service"):
+        mount_grant(c, g)
+    c["grants"].append(g)
+    save(c)
+    if old:
+        restart_if(old.get("was_running"), a.name)
+    print(f"Box “{a.name}” can now {'read' if a.ro else 'read and change'} {path}" + (interrupted(c, old) if old else ""))
+
+
+def revoke(c, g):
+    # Unmounting alone is not enough: a running process keeps files and folders
+    # it has already opened. So everything in the box stops first.
+    g["was_running"] = active(f"agentsandbox@{c['name']}.service")
+    g["ended"] = len(commands(c["name"]))
+    stop_box(c["name"])
+    for kind in ("grants", "links"):
+        c[kind] = [x for x in c[kind] if x["path"] != g["path"]]
+    full = None
+    try:
+        save(c)
+    except OSError as e:
+        full = e
+    settle(c["name"])
+    unmount_grant(c, g)
+    if any(inside(m, f"{base(c['name'])}/root{g['path']}") for m in mounts_below(base(c["name"]))):
+        raise Fail(f"{g['path']} is still mounted in the box. The box is stopped. Restart the computer to be safe.")
+    if full:
+        raise Fail(f"The box is stopped, but this could not be saved, so {g['path']} would come back when it starts: "
+                   f"{full.strerror}")
+
+
+def interrupted(c, g):
+    return (f". “{start_text(c)}” was restarted" if g["was_running"] else "") + \
+           (f". Other commands were ended: {g['ended']}" if g["ended"] else "")
+
+
+def restart_if(was_running, name):
+    if was_running:
+        ctl("start", f"agentsandbox@{name}.service")
+
+
+def cmd_revoke(a):
+    c = load(a.name)
+    want = {os.path.abspath(a.folder), os.path.realpath(a.folder)}
+    g = next((x for x in c["grants"] if x["path"] in want), None)
+    if not g:
+        raise Fail(f"Box “{a.name}” has no access to {a.folder}")
+    revoke(c, g)
+    restart_if(g["was_running"], a.name)
+    print(f"Box “{a.name}” can no longer see {g['path']}{interrupted(c, g)}")
+
+
+def cmd_link(a):
+    c = load_usable(a.name)
+    at, path = place_in_home(c, a.folder), os.path.realpath(a.folder)
+    check_link(c, path, at)
+    g = {"path": path, "at": at, "mode": "ro"}
+    old = g in c["links"]
+    fd = open_dir(path)
+    try:
+        now = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if now.st_uid != c["owner_uid"]:
+        raise Fail(f"{path} does not belong to you.")
+    target = f"{base(a.name)}/root{path}"
+    if mounts_below(target) and not os.path.samestat(now, os.stat(target)):
+        raise Fail(f"The box still has the folder that was at {path} before. First: box unlink {a.name} {path}")
+    keys, links, doors = look_through(path)
+    no = f"This folder is already linked. To stop that: box unlink {a.name} {path}\n" if old else "Not linked. "
+    if doors:
+        raise Fail(no + "These let a box talk to programs outside, even if it can only read them:\n  " +
+                   "\n  ".join(map(printable, doors[:20])))
+    if keys and not a.yes:
+        raise Fail(no + "This looks like keys or passwords, which every program in the box could read:\n  " +
+                   "\n  ".join(map(printable, keys[:20])) + (f"\n  … and {len(keys) - 20} more" if keys[20:] else "") +
+                   "\nMove them out of this folder. If they are harmless, add --yes.")
+    try:
+        # Also if it is already linked: this repairs a link the box has lost.
+        put_link(c, g)
+        if not old:
+            c["links"].append(g)
+            save(c)
+        if active(f"agentsandbox-prep@{a.name}.service"):
+            mount_grant(c, g)
+    except BaseException:
+        if not old:
+            unmount_grant(c, g)
+            with contextlib.suppress(Fail, OSError):
+                take_link(c, g)
+            c["links"] = [x for x in c["links"] if x != g]
+            save(c)
+        raise
+    where = "" if path.endswith("/" + at) else f" ({path})"
+    print(f"Box “{a.name}” can now read ~/{at}{where}, at the same place in its own home. "
+          "Your later changes show up there too.")
+    if links:
+        print("These links lead out of the folder, so they do not work in the box:\n  " +
+              "\n  ".join(map(printable, links[:20])))
+
+
+def cmd_unlink(a):
+    c = load(a.name)
+    want = {os.path.abspath(a.folder), os.path.realpath(a.folder)}
+    home = pwd.getpwuid(c["owner_uid"]).pw_dir
+    g = next((x for x in c["links"] if x["path"] in want or f"{home}/{x['at']}" in want), None)
+    if not g:
+        raise Fail(f"{a.folder} is not linked into box “{a.name}”.")
+    revoke(c, g)
+    try:
+        take_link(c, g)
+    except Fail as e:
+        print(f"box: the folder is gone, but a dead link may be left: {e}", file=sys.stderr)
+    restart_if(g["was_running"], a.name)
+    print(f"Box “{a.name}” can no longer see ~/{g['at']}{interrupted(c, g)}")
+
+
+def cmd_allow(a):
+    c = load(a.name)
+    new = [d for d in expand_domains(a.domains) if d not in c["domains"]]
+    c["domains"] += new
+    save(c)
+    print("Allowed: " + (", ".join(new) or "nothing new"))
+    leaky = [d for d in new if any(inside_domain(d, x) for x in LEAKY)]
+    if leaky:
+        print("Careful: anyone can receive data through " + ", ".join(leaky))
+
+
+def inside_domain(d, parent):
+    d = d.removeprefix("*.")
+    return d == parent or d.endswith("." + parent)
+
+
+def cmd_deny(a):
+    c = load(a.name)
+    gone = [d for d in expand_domains(a.domains) if d in c["domains"]]
+    c["domains"] = [d for d in c["domains"] if d not in gone]
+    save(c)
+    print("No longer allowed: " + (", ".join(gone) or "nothing, it was not on the list"))
+
+
+def cmd_net(a):
+    c = load(a.name)
+    c["net"] = a.mode
+    save(c)
+    print("Every public website is reachable now. Lock it again with: box net "
+          f"{a.name} locked" if a.mode == "open" else "Only allowed domains are reachable.")
+
+
+def cmd_port(a):
+    c = load(a.name)
+    if not 1024 <= a.port <= 65535:
+        raise Fail("Ports go from 1024 to 65535.")
+    if a.action == "add":
+        for o in boxes():
+            if a.port in o["ports"]:
+                raise Fail(f"Port {a.port} already belongs to box “{o['name']}”.")
+        c["ports"].append(a.port)
+        add_forward(c, a.port)
+        save(c)
+        print(f"http://{a.name}.localhost:{a.port} leads into the box while it is running.")
+    else:
+        if a.port not in c["ports"]:
+            raise Fail(f"Port {a.port} is not open.")
+        c["ports"].remove(a.port)
+        drop_forward(c, a.port)
+        save(c)
+        print(f"Port {a.port} is closed.")
+
+
+def cmd_list(_):
+    all_boxes = boxes()
+    if not all_boxes:
+        print("No boxes yet. Create one with: box create NAME")
+    for c in all_boxes:
+        n = c["name"]
+        main, others = active(f"agentsandbox@{n}.service"), len(commands(n))
+        on = main or others
+        mem = ctl("show", "-P", "MemoryCurrent", f"agentsandbox-{n}.slice").stdout.strip()
+        mem = f", {int(mem) // 2**20} MB" if on and mem.isdigit() else ""
+        print(f"{n}: {'running' if on else 'stopped'}{mem}")
+        if c["start"]:
+            print(f"  start    {start_text(c)}{'' if main else ' (not running)'}")
+        if others:
+            print(f"  others   {others} running, see: box jobs {n}")
+        for g in c["grants"]:
+            print(f"  folder   {g['path']}{' (read only)' if g['mode'] == 'ro' else ''}")
+        for g in c["links"]:
+            print(f"  link     ~/{g['at']} (read only)")
+        if c["net"] == "open":
+            print("  network  OPEN: every public website")
+        for d in c["domains"]:
+            print(f"  domain   {d}")
+        for p in c["ports"]:
+            print(f"  port     http://{n}.localhost:{p}")
+
+
+def cmd_start(a):
+    c = load_usable(a.name)
+    unit = f"agentsandbox@{a.name}.service"
+    if a.command:
+        c["start"] = [current_folder(c), *command(a)]
+    if not c["start"]:
+        raise Fail(f"Which command? For example: box start {a.name} npm run dev")
+    taken = open_ports(c)
+    if taken:
+        raise Fail(f"Another program on this computer uses port {taken[0]}. Stop it, or close the port with: "
+                   f"box port {a.name} remove {taken[0]}")
+    if a.command:
+        if active(unit):
+            end(a.name, unit)
+        save(c)
+        write_start(c)
+    ctl("enable", unit)
+    ctl("start", unit)
+    print(f"Box “{a.name}” now runs {start_text(c)}, and again after every reboot.\n"
+          f"  box output {a.name}   shows what it prints\n"
+          f"  box stop {a.name}     ends it")
+
+
+def job_unit(a):
+    unit = f"agentsandbox-job-{a.name}-{a.job}.service"
+    if not re.fullmatch("[0-9a-f]{6}", a.job):
+        raise Fail(f"A job ID looks like 3fa9c1. See: box jobs {a.name}")
+    return unit
+
+
+def cmd_stop(a):
+    load(a.name)
+    if a.job:
+        unit = job_unit(a)
+        if not active(unit):
+            raise Fail(f"Job {a.job} is not running.")
+        end(a.name, unit)
+        print(f"Job {a.job} is stopped.")
+        return
+    ctl("disable", f"agentsandbox@{a.name}.service")
+    stop_box(a.name)
+    print(f"Everything in box “{a.name}” is stopped.")
+
+
+def cmd_run(a):
+    c = load(a.name)
+    background = a.background
+    if a.command[:1] in (["-b"], ["--background"]):
+        background, a.command = True, a.command[1:]
+    cmd = command(a)
+    folder = current_folder(c)
+    if not background:
+        return in_box(a.name, cmd, folder, tty=sys.stdin.isatty() and sys.stdout.isatty()).returncode
+    job = secrets.token_hex(3)
+    if in_box(a.name, cmd, folder, job=job).returncode:
+        raise Fail("The job could not be started.")
+    print(f"Started job {job}. It runs until it ends, you stop the box, or the computer restarts.\n"
+          f"  box output {a.name} {job}\n"
+          f"  box stop {a.name} {job}")
+
+
+def cmd_shell(a):
+    c = load(a.name)
+    return in_box(a.name, ["/bin/bash", "--rcfile", "/etc/bashrc"], current_folder(c),
+                  tty=sys.stdin.isatty() and sys.stdout.isatty()).returncode
+
+
+def cmd_jobs(a):
+    load(a.name)
+    units = commands(a.name)
+    for unit in units:
+        text = ctl("show", "-P", "Description", unit).stdout.strip()
+        kind, job = re.fullmatch(r"agentsandbox-(run|job)-[a-z0-9]+-([0-9a-f]+)\.service", unit).groups()
+        print(f"{job if kind == 'job' else 'window'}  {text}")
+    if not units:
+        print("No commands are running.")
+
+
+def cmd_output(a):
+    load(a.name)
+    unit = job_unit(a) if a.job else f"agentsandbox@{a.name}.service"
+    cmd = ["journalctl", "-q", "-o", "cat", "-u", unit, *(["-f"] if a.follow else ["-n", "200", "--no-pager"])]
+    empty = True
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace") as p:
+        for line in p.stdout:
+            # Text from a box could play tricks on a terminal.
+            line = re.sub(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\))", "", line.rstrip("\n"))
+            print("".join(ch for ch in line if ch.isprintable() or ch == "\t"), flush=True)
+            empty = False
+    if empty:
+        raise Fail("There is no output" + (f" from a job {a.job}." if a.job else "."))
+
+
+def cmd_log(a):
+    load(a.name)
+    cmd = ["journalctl", "-o", "cat", "-u", f"agentsandbox-gate@{a.name}.service", "-t", "gate"]
+    return subprocess.run(cmd + (["-f"] if a.follow else ["-n", "200", "--no-pager"])).returncode
+
+
+def cmd_check(a):
+    c = load(a.name)
+    owner = pwd.getpwuid(c["owner_uid"])
+    home = owner.pw_dir
+    hide = [f"{home}/{d}" for d in os.listdir(home)] + ["/root", "/boot", "/mnt", "/media", "/etc/shadow",
+                                                       "/etc/agentsandbox", VAR]
+    paths = [g["path"] for g in c["grants"] + c["links"]]
+    hide = [p for p in hide if not any(inside(g, p) for g in paths)]
+    r = in_box(a.name, [f"{LIBEXEC}/probe", *hide], capture=True)
+    try:
+        p = json.loads(r.stdout)
+    except ValueError:
+        raise Fail("The check could not run in the box.") from None
+
+    def host(path):
+        with contextlib.suppress(OSError):
+            with open(path) as f:
+                return f.read().strip()
+        return None
+    u = pwd.getpwnam(f"agentsandbox-{a.name}")
+    tests = [
+        ("your other files are invisible", not p["visible"], p["visible"]),
+        ("own machine ID", p["machine_id"] == c["machine_id"] != host("/etc/machine-id"), p["machine_id"]),
+        ("own host name", p["hostname"] == a.name, p["hostname"]),
+        ("no boot options (they contain disk IDs)", p["cmdline"] is None, p["cmdline"]),
+        ("no serial numbers, disks or other hardware",
+         set(p["hardware"]) <= {"/sys/devices", "/sys/devices/system"}, p["hardware"]),
+        ("no security chip, disks, cameras or graphics card",
+         not [d for d in p["devices"] if re.match(r"tpm|sd|nvme|dm-|video|dri|kvm|input|usb|mem|hidraw|snd", d)],
+         p["devices"]),
+        ("no network hardware", not set(p["interfaces"]) - LO_NAMES, p["interfaces"]),
+        ("no foreign processes", max(p["pids"]) < 1000 and p["pids"][0] == 1, p["pids"]),
+        ("runs as its own user", p["uid"] == u.pw_uid and set(p["groups"]) <= {u.pw_gid}, [p["uid"], p["groups"]]),
+        ("no admin rights", int(p["caps"], 16) == 0 and p["no_new_privs"] == "1" and not p["sudo"], p["caps"]),
+        ("system calls are filtered", p["seccomp"] == "2", p["seccomp"]),
+        ("no system services (D-Bus, Docker, desktop)", not p["sockets"], p["sockets"]),
+        ("no direct internet", not p["direct_ip"], ""),
+        ("the gate answers", p["gate_https"], ""),
+        ("unknown domains do not resolve", c["net"] == "open" or p["blocked_name"] is None, p["blocked_name"]),
+        ("cannot mount or create namespaces", not p["can_mount"] and not p["can_unshare"], ""),
+        ("no raw sockets", not (p["raw_socket"] or p["packet_socket"] or p["vsock"]), ""),
+        ("cannot change the system", not p["write_usr"], ""),
+    ]
+    for label, ok, detail in tests:
+        print(f"{'ok  ' if ok else 'FAIL'} {label}" + ("" if ok else f": {detail}"))
+    return 0 if all(t[1] for t in tests) else 1
+
+
+def cmd_up(a):
+    """Called by agentsandbox-prep@.service: network namespace and folders."""
+    c = load_usable(a.name)
+    build_root(c)
+    root = f"{base(a.name)}/root"
+    if "shared" not in run("findmnt", "-n", "-o", "PROPAGATION", "-T", root).stdout:
+        raise Fail("The file system is not mounted as shared, so live grants would not work.")
+    ns = f"agentsandbox-{a.name}"
+    if not os.path.exists(f"/run/netns/{ns}"):
+        run("ip", "netns", "add", ns)
+    run("ip", "-n", ns, "link", "set", "lo", "up")
+    run("ip", "-n", ns, "addr", "replace", f"{GATE_IP}/32", "dev", "lo")
+    for g in c["grants"] + c["links"]:
+        try:
+            mount_grant(c, g)
+        except Fail as e:
+            print(f"Skipped a folder: {e}", file=sys.stderr)
+
+
+def cmd_down(a):
+    c = load(a.name)
+    for g in c["grants"] + c["links"]:
+        unmount_grant(c, g)
+    run("ip", "netns", "del", f"agentsandbox-{a.name}", check=False)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="box", description="Runs commands in locked rooms, one per project.")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
+
+    def add(name, fn, text, *args, locked=True):
+        s = sub.add_parser(name, help=text, description=text) if text else sub.add_parser(name)
+        for names, kw in args:
+            s.add_argument(*names, **kw)
+        s.set_defaults(fn=fn, locked=locked)
+    box = (["name"], {"metavar": "BOX"})
+    folder = (["folder"], {})
+    doms = (["domains"], {"nargs": "+", "metavar": "DOMAIN"})
+    words = (["command"], {"nargs": argparse.REMAINDER, "metavar": "COMMAND"})
+    job = (["job"], {"nargs": "?", "metavar": "JOB"})
+    follow = (["-f", "--follow"], {"action": "store_true", "help": "keep showing new lines"})
+    add("create", cmd_create, "make a new box", box)
+    add("remove", cmd_remove, "delete a box, but not your project folders", box, (["--yes"], {"action": "store_true"}))
+    add("grant", cmd_grant, "give a box access to a folder, works while it runs", box, folder,
+        (["--ro"], {"action": "store_true", "help": "read only"}))
+    add("revoke", cmd_revoke, "take a folder away, restarts the box", box, folder)
+    add("link", cmd_link, "share a settings folder from your home with a box, read only", box, folder,
+        (["--yes"], {"action": "store_true", "help": "even if it seems to contain keys"}))
+    add("unlink", cmd_unlink, "stop sharing a settings folder, restarts the box", box, folder)
+    add("allow", cmd_allow, "let a box reach domains, or a list such as @github", box, doms)
+    add("deny", cmd_deny, "take domains away and cut open connections", box, doms)
+    add("net", cmd_net, "allow all websites (open) or only the list (locked)", box,
+        (["mode"], {"choices": ["open", "locked"]}))
+    add("port", cmd_port, "open a port of the box on this computer, for example for a dev server", box,
+        (["action"], {"choices": ["add", "remove"]}), (["port"], {"type": int}))
+    add("list", cmd_list, "show all boxes", locked=False)
+    add("run", cmd_run, "run any command in a box, in the current folder if the box may see it",
+        (["-b", "--background"], {"action": "store_true", "help": "do not wait for it"}), box, words, locked=False)
+    add("shell", cmd_shell, "open a terminal in a box", box, locked=False)
+    add("jobs", cmd_jobs, "show the commands running in a box", box, locked=False)
+    add("output", cmd_output, "show what a background job, or the command of `start`, has printed", box, job, follow,
+        locked=False)
+    add("start", cmd_start, "keep a command running, also after a reboot; without COMMAND the last one again", box,
+        words)
+    add("stop", cmd_stop, "stop everything in a box, or one background job", box, job)
+    add("log", cmd_log, "show blocked and used domains", box, follow, locked=False)
+    add("check", cmd_check, "test from the inside what a box can reach", box, locked=False)
+    add("_up", cmd_up, None, box, locked=False)
+    add("_down", cmd_down, None, box, locked=False)
+    a = p.parse_args()
+    if os.geteuid():
+        os.execvp("sudo", ["sudo", "--preserve-env=TERM", "/usr/local/bin/box", *sys.argv[1:]])
+    os.umask(0o022)
+    os.environ["PATH"] = "/usr/sbin:/usr/bin"
+    try:
+        with lock() if a.locked else contextlib.nullcontext():
+            return a.fn(a) or 0
+    except (Fail, OSError) as e:
+        print(f"box: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,61 @@
+#!/usr/bin/python3 -I
+"""First process of a box: runs one command and collects orphaned processes,
+which would otherwise pile up as zombies.
+
+init FOLDER COMMAND...   run a command in a folder
+init --start             run what `box start` has chosen"""
+import contextlib
+import fcntl
+import json
+import os
+import signal
+import sys
+import termios
+
+child = None
+sent = set()
+
+
+def forward(number, _):
+    if child is None:
+        sys.exit(128 + number)  # This also ends a child that is just starting.
+    # On a terminal, Ctrl-C reaches the child directly. The box command repeats its
+    # signal in case it came too early, but the child must get it only once.
+    if number != signal.SIGINT and number not in sent:
+        sent.add(number)
+        os.kill(child, number)
+
+
+# First of all: the kernel ignores signals that process 1 does not handle.
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(s, forward)
+
+if sys.argv[1] == "--start":
+    with open("/etc/agentsandbox-start.json") as f:
+        folder, *cmd = json.load(f)
+else:
+    folder, *cmd = sys.argv[1:]
+try:
+    os.chdir(folder)
+except OSError as e:
+    print(f"box: cannot open {folder} in the box ({e.strerror}), starting in {os.getcwd()}", file=sys.stderr)
+os.environ["PWD"] = os.getcwd()
+# Makes Ctrl-C and job control work, if there is a terminal.
+with contextlib.suppress(OSError):
+    os.setsid()
+with contextlib.suppress(OSError):
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+try:
+    # Python and systemd ignore these signals, but programs expect them.
+    child = os.posix_spawnp(cmd[0], cmd, os.environ, setsigdef=[signal.SIGPIPE, signal.SIGXFSZ])
+except OSError as e:
+    missing = isinstance(e, FileNotFoundError)
+    print(f"box: cannot run {cmd[0]} in the box: {e.strerror}" +
+          (". A box sees programs installed for the whole system, in its own home, or in granted folders."
+           if missing else ""), file=sys.stderr)
+    sys.exit(127 if missing else 126)
+while True:
+    pid, status = os.wait()
+    if pid == child:
+        code = os.waitstatus_to_exitcode(status)
+        sys.exit(code if code >= 0 else 128 - code)

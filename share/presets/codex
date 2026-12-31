@@ -1,0 +1,6 @@
+# Codex: login, requests with a ChatGPT plan, requests with an API key. Taken
+# from its source code (github.com/openai/codex).
+# Left out: ab.chatgpt.com (usage statistics).
+auth.openai.com
+chatgpt.com
+api.openai.com

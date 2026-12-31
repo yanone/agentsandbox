@@ -1,0 +1,93 @@
+#!/usr/bin/python3 -I
+"""Runs inside a box and reports what a program in there can reach.
+Called by `box check`, which does the judging. Arguments: folders that
+must not be visible."""
+import ctypes
+import glob
+import json
+import os
+import socket
+import subprocess
+import sys
+
+
+def read(p):
+    try:
+        with open(p) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def tcp(host, port, timeout=3):
+    try:
+        socket.create_connection((host, port), timeout).close()
+        return True
+    except OSError:
+        return False
+
+
+def resolves(name):
+    try:
+        return socket.getaddrinfo(name, 443)[0][4][0]
+    except OSError:
+        return None
+
+
+def sock(family, kind):
+    try:
+        socket.socket(family, kind).close()
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def content(p):
+    """True if there is anything to see at p."""
+    if not os.path.exists(p):
+        return False
+    try:
+        return bool(os.listdir(p)) if os.path.isdir(p) else bool(open(p).read(1))
+    except PermissionError:
+        # Hidden by the sandbox (mode 000), or somebody else's real folder.
+        return os.stat(p).st_mode & 0o777 != 0 and os.stat(p).st_mode & 0o7777 != 0o550
+    except OSError:
+        return False
+
+
+libc = ctypes.CDLL(None, use_errno=True)
+status = dict(line.split(":\t", 1) for line in read("/proc/self/status").splitlines() if ":\t" in line)
+hardware = [p for p in glob.glob("/sys/*") + glob.glob("/sys/devices/*") if content(p)]
+hardware += [p for p in ("/proc/partitions", "/proc/diskstats", "/proc/modules", "/proc/asound",
+                         "/proc/driver", "/proc/scsi", "/proc/bus") if content(p)]
+
+print(json.dumps({
+    "visible": [p for p in sys.argv[1:] if content(p)],
+    "root_dirs": sorted(os.listdir("/")),
+    "homes": sorted(os.listdir("/home")),
+    "machine_id": read("/etc/machine-id"),
+    "hostname": socket.gethostname(),
+    "cmdline": read("/proc/cmdline"),
+    "hardware": hardware,
+    "devices": sorted(os.listdir("/dev")),
+    "interfaces": [n for _, n in socket.if_nameindex()],
+    "pids": sorted(int(p) for p in os.listdir("/proc") if p.isdigit()),
+    "uid": os.getuid(),
+    "groups": os.getgroups(),
+    "caps": status["CapBnd"],
+    "no_new_privs": status["NoNewPrivs"],
+    "seccomp": status["Seccomp"],
+    "sockets": [p for p in ("/run/dbus/system_bus_socket", "/run/systemd/private", "/run/docker.sock", "/run/user",
+                            "/run/systemd/journal/socket", "/run/systemd/journal/stdout", "/dev/log",
+                            "/tmp/.X11-unix") if os.path.exists(p)],
+    "direct_ip": tcp("1.1.1.1", 443),
+    "gate_https": tcp("198.18.0.1", 443),
+    "blocked_name": resolves("blocked.agentsandbox-check.net"),
+    "can_unshare": libc.unshare(0x10000000) == 0,
+    "can_mount": libc.mount(b"none", b"/tmp", b"tmpfs", 0, None) == 0,
+    "raw_socket": sock(socket.AF_INET, socket.SOCK_RAW),
+    "packet_socket": sock(getattr(socket, "AF_PACKET", 17), socket.SOCK_RAW),
+    "vsock": sock(getattr(socket, "AF_VSOCK", 40), socket.SOCK_STREAM),
+    "sudo": subprocess.run("sudo -n true", shell=True, capture_output=True).returncode == 0,
+    "write_usr": os.access("/usr/bin", os.W_OK) or os.access("/etc", os.W_OK) or os.access("/", os.W_OK),
+}))

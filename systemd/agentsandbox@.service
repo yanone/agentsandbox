@@ -1,0 +1,93 @@
+# One box, with the command chosen by `box start`.
+# `box run` and `shell` read the sandbox settings from this same file, so
+# there is only one definition of the sandbox.
+[Unit]
+Description=agentsandbox %i
+Requires=agentsandbox-prep@%i.service agentsandbox-gate@%i.socket
+After=agentsandbox-prep@%i.service agentsandbox-gate@%i.socket
+
+[Install]
+WantedBy=multi-user.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/libexec/agentsandbox/init --start
+Restart=on-failure
+RestartSec=3
+# The command does not exist or cannot be run.
+RestartPreventExitStatus=126 127
+OOMPolicy=continue
+KillMode=control-group
+TimeoutStopSec=15
+
+# --- sandbox: every line below also applies to `box run` and `shell` ---
+User=agentsandbox-%i
+Group=agentsandbox-%i
+Slice=agentsandbox-%i.slice
+WorkingDirectory=/home/agent
+EnvironmentFile=/var/lib/agentsandbox/%i/env
+UMask=0022
+
+# Files: start from an empty root and add only what is listed.
+# Granted folders are mounted below root/ by agentsandbox and propagate in live.
+RootDirectory=/var/lib/agentsandbox/%i/root
+MountAPIVFS=yes
+BindReadOnlyPaths=/usr
+BindReadOnlyPaths=-/opt
+BindReadOnlyPaths=-/etc/alternatives
+BindReadOnlyPaths=-/etc/crypto-policies
+BindReadOnlyPaths=-/etc/fonts
+BindReadOnlyPaths=-/etc/ld.so.cache
+BindReadOnlyPaths=-/etc/ld.so.conf
+BindReadOnlyPaths=-/etc/ld.so.conf.d
+BindReadOnlyPaths=-/etc/pki/ca-trust
+BindReadOnlyPaths=-/etc/pki/tls/certs
+BindReadOnlyPaths=-/etc/pki/tls/cert.pem
+BindReadOnlyPaths=-/etc/pki/tls/openssl.cnf
+BindReadOnlyPaths=-/etc/ssl
+BindReadOnlyPaths=-/etc/protocols
+BindReadOnlyPaths=-/etc/services
+BindReadOnlyPaths=-/etc/mime.types
+BindPaths=/var/lib/agentsandbox/%i/home:/home/agent
+PrivateTmp=yes
+TemporaryFileSystem=/dev/shm:rw,nosuid,nodev,mode=1777
+# “+” means: inside the box's root, not on the computer.
+InaccessiblePaths=-+/usr/lib/sysimage
+BindLogSockets=no
+
+# Identity: no devices, serial numbers, security chip or host name.
+PrivateDevices=yes
+TemporaryFileSystem=/sys/devices:ro
+BindReadOnlyPaths=-/sys/devices/system/cpu
+InaccessiblePaths=-+/sys/block -+/sys/bus -+/sys/class -+/sys/dev -+/sys/firmware -+/sys/fs
+InaccessiblePaths=-+/sys/hypervisor -+/sys/kernel -+/sys/module -+/sys/power
+InaccessiblePaths=-+/proc/cmdline -+/proc/partitions -+/proc/diskstats -+/proc/swaps -+/proc/modules
+InaccessiblePaths=-+/proc/driver -+/proc/asound -+/proc/acpi -+/proc/bus -+/proc/scsi -+/proc/fs -+/proc/interrupts
+ProtectHostname=private:%i
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectClock=yes
+
+# Processes: the box sees only its own.
+PrivatePIDs=yes
+ProtectProc=invisible
+PrivateIPC=yes
+
+# Network: a namespace with nothing but loopback. The only way out is the
+# gate, whose sockets systemd opens inside this namespace.
+NetworkNamespacePath=/run/netns/agentsandbox-%i
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+# Privileges.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+KeyringMode=private
+SystemCallArchitectures=native
+SystemCallFilter=~@clock @cpu-emulation @keyring @module @mount @obsolete @raw-io @reboot @swap bpf perf_event_open userfaultfd io_uring_setup io_uring_enter io_uring_register
+SystemCallErrorNumber=EPERM

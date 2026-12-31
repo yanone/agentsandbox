@@ -1,2 +1,302 @@
 # agentsandbox
 
+`box` runs any command-line program on Linux so that it can only see the folders and reach the websites you choose. That also holds for every program it starts.
+
+It’s meant for programs you don’t fully trust with your files, such as coding agents, `npm install` or a script from the internet. If one of them turns hostile, it can’t read your other files or send them to a website you haven’t allowed.
+
+## Install
+
+You need Fedora 45 (systemd 258 or newer) and `sudo`.
+
+```sh
+./install.sh
+```
+
+## Quick start
+
+A **box** is a closed room for one project. Make one, then put things in it:
+
+```sh
+box create website                       # a new, empty box called “website”
+box grant website ~/Code/website         # it may see this folder
+box allow website registry.npmjs.org     # it may reach this website
+```
+
+Now put `box run website` in front of any command:
+
+```sh
+cd ~/Code/website
+box run website npm install
+box run website npm test
+box run website python3 script.py
+box shell website                        # or open a terminal in the box
+```
+
+You can grant folders and allow websites at any time, also while a program is running.
+
+Only here for T3 Code and coding agents? Go to the [complete setup](#complete-setup-t3-code-all-agents-all-lists).
+
+## Getting a program to work in a box
+
+`box` knows nothing about particular programs. Each one needs up to three things:
+
+1. **It must be installed where the box can see it.** There are three places:
+
+   | Installed | Who can use it | Example |
+   |---|---|---|
+   | For the whole system | You and every box | `sudo dnf install nodejs`, outside the box |
+   | In the box’s own home folder | Only this box, not you | `npm install -g --prefix ~/.local cowsay`, in `box shell website` |
+   | In a granted project folder | You and this box | `box run website npm install` puts packages in `node_modules` |
+
+   Every box has a home folder of its own, separate from yours and from your projects. `box remove` deletes it. Programs in *your* home folder, such as `~/.local/bin`, are invisible to a box.
+
+2. **It needs its folders:** `box grant`.
+3. **It needs its websites:** `box allow`. If you don’t know which, run the program, then look at what was blocked:
+
+   ```sh
+   box log website                       # BLOCK api.example.com …
+   box allow website api.example.com
+   ```
+
+Programs also keep their logins and settings in the box’s home folder. So you log in once per box. Settings can be [shared](#sharing-settings-between-boxes).
+
+**What doesn’t work in a box:** `sudo`, programs with windows, Docker and Podman, and internet connections other than HTTPS. Use Git over HTTPS, not SSH.
+
+## Programs that keep running
+
+```sh
+box port website add 3000                # open port 3000 of the box on this computer
+box start website npm run dev            # keep this running, also after a reboot
+```
+
+The dev server is now at `http://website.localhost:3000`. `box output website` shows what it prints, `box stop website` ends it, and `box start website` starts it again. For something that only needs to run once in the background, use `box run website --background COMMAND`.
+
+## Sharing settings between boxes
+
+If a program keeps its settings in a folder of its own, you can link that folder into your boxes instead of setting up each one:
+
+```sh
+box link myproject ~/.config/opencode
+```
+
+- The program finds it at the same place in the box’s home, `~/.config/opencode`.
+- When you change your settings, all linked boxes have the change. Most programs read it when they next start.
+- It’s always read-only. So a box can’t change your settings, and any number of boxes can share a folder.
+- If the box already had a folder there, `link` renames it to `opencode.box-own`, and `unlink` brings it back.
+
+**Everything in a linked folder can be read in the box, so it must not contain keys or passwords.** `link` stops if it finds something that looks like one, but it can’t recognise every kind, and it only looks when you run it. `--yes` links the folder anyway. Folders known for logins or chats are refused, such as `~/.ssh`, `~/.claude`, `~/.codex` and `~/.local/share`.
+
+This only suits programs that don’t need to write to their settings folder. Claude Code and Codex do, and keep logins and chats there too, so set those up once per box.
+
+## Example: coding agents
+
+Agents are ordinary programs, so the same steps apply. `./extras/install-agents.sh` installs Claude Code, Codex and Antigravity for the whole system, and running it again updates them. It’s optional: you can install them any other way that a box can see (see the table above). Any other agent works too.
+
+```sh
+box create myproject
+box grant myproject ~/Code/myproject
+box allow myproject @claude              # a ready-made list of the websites Claude Code needs
+
+cd ~/Code/myproject
+box run myproject claude
+```
+
+| Agent | Websites | First login |
+|---|---|---|
+| Claude Code | `@claude` | `box run myproject claude`, then `/login` |
+| Codex | `@codex` | `box run myproject codex login --device-auth` |
+| Antigravity | `@antigravity` | `box run myproject agy` |
+| OpenCode | `@opencode` and your model provider, such as `openrouter.ai` | `box run myproject opencode auth login` |
+
+**OpenCode** isn’t part of the install script: `sudo npm install -g opencode-ai` and `sudo dnf install ripgrep`, which it would otherwise download from GitHub. Its settings can be the same in all boxes. Start it once outside a box first, so that it creates its settings folder:
+
+```sh
+box allow myproject @opencode openrouter.ai
+box link myproject ~/.config/opencode
+box run myproject opencode auth login    # paste a key; OpenRouter can limit what each key may spend
+```
+
+If a key is in `opencode.json`, for example for an MCP server, replace it with `{file:~/.my-key}`. Then create that file on your computer and in each box, otherwise OpenCode doesn’t start there:
+
+```sh
+box run myproject sh -c 'cat > ~/.my-key'    # paste the key, then Enter and Ctrl-D
+```
+
+MCP servers and plugins must also be installed where the box can see them, and need their websites allowed. Tested with OpenCode 1.19.6.
+
+Codex has a sandbox of its own that can’t start in a box. Start it with `codex --sandbox danger-full-access`; the box protects you instead.
+
+## Example: T3 Code
+
+T3 Code controls several agents. In the box runs its server, a program that keeps running and has a port. You use it from outside, in a browser or in the T3 Code desktop app. Set up the agents as above, then:
+
+```sh
+./extras/install-t3.sh
+box port myproject add 4101              # a different port for each box
+cd ~/Code/myproject
+box start myproject t3 serve --host myproject.localhost --port 4101 --no-browser
+box run myproject t3 pair                # after a few seconds; prints the login address
+```
+
+- **Browser:** open the “Pairing URL”.
+- **Desktop app:** first switch off **Settings → Environments → Local environment**. Otherwise the app can also run agents on your computer, outside any box. Then choose **Add environment** there and paste the “Pairing URL”. You can add several boxes.
+
+In T3 Code’s settings, give Codex full access.
+
+## Complete setup: T3 Code, all agents, all lists
+
+Everything from the examples above in order, on a fresh computer. Delete the lines you don’t need, and use the same terminal for all steps.
+
+**1. Install.** In the folder of this README:
+
+```sh
+sudo dnf install git gh nodejs nodejs-npm python3 python3-pip rust cargo ripgrep
+./install.sh
+./extras/install-t3.sh
+sudo npm install -g opencode-ai                        # OpenCode
+./extras/install-agents.sh claude codex antigravity    # optional, see below
+```
+
+You can skip the last line and install the agents any other way, as long as it’s for the whole system, for example `sudo npm install -g @openai/codex`. The makers’ own install scripts usually put them in your home folder, where a box can’t see them. To check: `command -v claude codex agy opencode` must not show a path in your home folder.
+
+**2. Make the box.** Change the first three lines:
+
+```sh
+BOX=myproject
+FOLDER=~/Code/myproject                  # must exist
+PORT=4101                                # a different one for each box
+
+box create $BOX
+box grant $BOX "$FOLDER"
+
+box allow $BOX @claude                   # Claude Code
+box allow $BOX @codex                    # Codex
+box allow $BOX @antigravity              # Antigravity
+box allow $BOX @opencode openrouter.ai   # OpenCode with OpenRouter
+box allow $BOX @github                   # Git over HTTPS, and gh
+box allow $BOX @npm                      # npm install
+box allow $BOX @python                   # pip install
+box allow $BOX @rust                     # cargo and rustup
+box allow $BOX @playwright               # test browsers for Playwright
+
+box link $BOX ~/.config/opencode         # your OpenCode settings; start it once outside first
+box port $BOX add $PORT
+box check $BOX                           # every line should say “ok”
+```
+
+**3. Log in.** One line at a time, because each one asks you something:
+
+```sh
+cd "$FOLDER"
+box run $BOX claude                      # type /login, then quit
+box run $BOX codex login --device-auth
+box run $BOX agy                         # choose Google, then quit
+box run $BOX opencode auth login         # choose OpenRouter, paste a key for this box
+box run $BOX gh auth login               # choose HTTPS, paste a token limited to this project
+```
+
+**4. Start T3 Code:**
+
+```sh
+box start $BOX t3 serve --host $BOX.localhost --port $PORT --no-browser
+until box run $BOX t3 pair 2>/dev/null; do sleep 2; done    # repeats until T3 Code is ready
+```
+
+Open the “Pairing URL” it prints, in a browser or in the [desktop app](#example-t3-code). In T3 Code’s settings, give Codex full access.
+
+**Only for Playwright:** its Chromium comes from a Google address where anyone can receive data, so allow that just for the download:
+
+```sh
+box allow $BOX storage.googleapis.com
+box run $BOX npx playwright install chromium
+box deny $BOX storage.googleapis.com
+```
+
+## All commands
+
+| Command | What it does |
+|---|---|
+| `box create BOX` | Make an empty box. |
+| `box remove BOX --yes` | Delete it with its logins and settings. Your project folders stay. |
+| `box list` | Show all boxes and what they may do. |
+| **Access** | |
+| `box grant BOX FOLDER [--ro]` | Let it see and change a folder, or only read it with `--ro`. |
+| `box revoke BOX FOLDER` | Take the folder away. This restarts the box, because programs could keep files open. |
+| `box link BOX FOLDER` | Share a settings folder from your home, read-only. |
+| `box unlink BOX FOLDER` | Stop sharing it. This restarts the box. |
+| `box allow BOX WEBSITE…` | Let it reach websites. `example.com` is only that name, `*.example.com` its subdomains. |
+| `box deny BOX WEBSITE…` | Take them away, and cut open connections. |
+| `box net BOX open` / `locked` | Allow all public websites for a while / only the allowed ones again. |
+| `box log BOX [-f]` | Show blocked and used websites, and how much was sent. |
+| `box port BOX add` / `remove PORT` | Open or close a port of the box on this computer. |
+| **Running** | |
+| `box run BOX COMMAND…` | Run a command in the current folder. With `--background`, don’t wait for it. |
+| `box shell BOX` | Open a terminal. |
+| `box start BOX [COMMAND…]` | Keep a command running, also after a reboot. |
+| `box stop BOX [JOB]` | End everything in the box, or one background job. |
+| `box jobs BOX`, `box output BOX [JOB]` | Show what is running, and what it printed. |
+| `box check BOX` | Try to break out, and report what was possible. |
+
+Names with `@` are ready-made lists of websites, nothing more: `@claude` `@codex` `@antigravity` `@opencode` `@github` `@npm` `@python` `@rust` `@playwright`. They are plain text files in [share/presets](share/presets), and you can add your own: put a file there and run `./install.sh` again.
+
+## How it works
+
+```
+ your computer                          box “myproject”
+                                        (Unix user agentsandbox-myproject)
+┌───────────────────────┐              ┌─────────────────────────────────────┐
+│ /usr, /opt            │─ read only ─▶│ /usr, /opt                          │
+│ ~/Code/myproject      │─ grant ─────▶│ the same path                       │
+│ ~/.config/opencode    │─ link ──────▶│ same place in its home, read only   │
+│ ~/.ssh, other files   │              │ (do not exist)                      │
+│                       │              │ /home/agent: its own home           │
+│ your browser          │─ port ──────▶│ any program                         │
+└───────────────────────┘              └──────────────────┬──────────────────┘
+                                                          │ only way out
+              allowed websites ◀── HTTPS ─ website filter ┘
+```
+
+**Folders are granted by mounting, not by permissions.** A box starts with an almost empty file system: the system’s programs, read-only, a few settings, and a home of its own. `grant` mounts your folder into it under the same path, also while it runs. What you haven’t granted isn’t forbidden there, it doesn’t exist. `link` does the same read-only, and puts a link to it in the box’s home.
+
+**Each box is its own Unix user**, without a password or login. The mount translates ownership: inside, your files seem to belong to the box’s user; on disk they stay yours, including new files. So agentsandbox never changes permissions or owners in your projects. The user is a second wall: a program that got out of its box would still not be you, and boxes can’t touch each other.
+
+**The network is a single door.** A box has no network connection at all. A small filter outside it reads the name of each requested site and connects only if it is allowed. It never connects to this computer or your home network, and never looks up blocked names. If it fails, nothing gets through. No firewall such as OpenSnitch is needed.
+
+**Everything else is closed.** No admin rights, no new privileges, no namespaces, filtered system calls, no access to the desktop, D-Bus or Docker. Each box has a made-up machine ID and host name. Serial numbers, disks, security chip, network hardware and programs outside the box are hidden.
+
+**systemd does the work.** One file, `systemd/agentsandbox@.service`, defines the sandbox for all commands. `box` itself only runs when you call it; it needs `sudo` to mount folders and start boxes. SELinux can stay on, but agentsandbox has no SELinux rules of its own.
+
+| Where | What |
+|---|---|
+| `/etc/agentsandbox/BOX.json` | Folders, links, websites, ports and the command of `box start` |
+| `/var/lib/agentsandbox/BOX/home` | The box’s home, with its logins and settings |
+| `/usr/local/libexec/agentsandbox/gate` | The website filter |
+
+## What it does not stop
+
+- **Data leaving through allowed websites.** An agent can send anything it sees to its own provider. GitHub, npm and Google addresses let anyone receive data; `allow` warns about these.
+- **Pages from a box in your normal browser**, or in a browser tab of the T3 Code desktop app. Their code runs outside the box and can send data to any website. This window can only open boxes (`sudo dnf install chromium` first):
+
+  ```sh
+  chromium-browser --user-data-dir="$HOME/.config/agentsandbox-browser" \
+    --proxy-server=http://127.0.0.1:9 --webrtc-ip-handling-policy=disable_non_proxied_udp \
+    http://myproject.localhost:4101
+  ```
+
+- **Agents’ account features.** Claude connectors (mail, documents) run on Anthropic’s servers. Turn them off, or use a separate account. Limit GitHub tokens to the project.
+- **You running the agent’s work.** Git hooks, build scripts and editor settings in a project run with your rights if you start them outside. Use `box run`.
+- **Tricks in terminal output.** `run` and `shell` show a program’s output as it is.
+- **Piped commands after a closed window.** If a script, not your shell, started `box run … | …`, closing the window can leave the command running in its box. `box jobs` shows it, `box stop BOX` ends it.
+- **Sockets in granted folders.** If a program outside keeps a socket in a folder that a box can see, the box can talk to that program, even with `--ro`.
+- **Commands in the same box** can reach each other’s files. Use one box per project.
+- **Everything about the computer.** Processor, memory, kernel version, time zone and disk volume names stay visible.
+- **Kernel bugs, and heavy use of processor or memory.**
+
+## Tests
+
+```sh
+tests/run.sh                               # all, about 2 minutes, needs Docker and internet
+tests/run.sh files|net|life|cmds|link|reboot    # one suite
+```
+
+They run on Fedora 45 in a privileged container. Not covered there: SELinux, a graphical desktop, and agents that are logged in. Run `box check` on the real computer.

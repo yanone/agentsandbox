@@ -1,0 +1,7 @@
+# Playwright's browsers. Its Chromium comes from storage.googleapis.com, where
+# anyone can receive data. Allow that only for the download:
+#   box allow BOX storage.googleapis.com
+#   box shell BOX -- npx playwright install chromium
+#   box deny BOX storage.googleapis.com
+cdn.playwright.dev
+playwright.download.prss.microsoft.com

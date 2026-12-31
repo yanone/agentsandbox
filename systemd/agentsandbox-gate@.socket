@@ -1,0 +1,22 @@
+# These sockets are opened inside the box's network namespace and handed to a
+# gate process that runs outside of it.
+[Unit]
+Description=agentsandbox %i: way out
+# Starting and stopping a box often is fine.
+StartLimitIntervalSec=0
+Requires=agentsandbox-prep@%i.service
+After=agentsandbox-prep@%i.service
+# Without this, sockets.target waits for this socket, this socket for
+# agentsandbox-prep, and agentsandbox-prep for sockets.target: at boot, systemd would
+# break the circle by not starting the box.
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Socket]
+NetworkNamespacePath=/run/netns/agentsandbox-%i
+ListenDatagram=198.18.0.1:53
+ListenStream=198.18.0.1:53
+ListenStream=198.18.0.1:80
+ListenStream=198.18.0.1:443
+Service=agentsandbox-gate@%i.service

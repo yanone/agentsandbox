@@ -1,0 +1,372 @@
+#!/bin/bash
+# Runs as root inside the test container. Suites: files net life cmds link
+# Needs internet access for the net suite.
+cd /
+pass=0 fail=0
+ok() { # description, command...
+    local what=$1; shift
+    if out=$("$@" 2>&1); then pass=$((pass + 1)); echo "ok   $what"
+    else fail=$((fail + 1)); echo "FAIL $what"; printf '%s\n' "$out" | tail -5 | sed 's/^/     /'; fi
+}
+no() { local what=$1; shift; ok "$what" bash -c '! "$@"' _ "$@"; }
+me() { runuser -u tester -- env HOME=/home/tester "$@"; }
+ab() { me box "$@"; }
+# in BOX 'script'
+in_() { local b=$1; shift; ab run "$b" bash -c "$1"; }
+export -f me ab in_
+until_ok() { for _ in $(seq 60); do "$@" >/dev/null 2>&1 && return; sleep .25; done; "$@"; }
+export -f until_ok
+P=/home/tester/proj
+# T3 Code is the example of a real program that keeps running.
+t3() { ab start "$1" t3 serve --host "$1.localhost" --port "$2" --no-browser; }
+export -f t3
+
+setup() {
+    me bash -c 'cd ~; mkdir -p proj/sub ro .ssh private outer/inner; echo hi >proj/a; echo r >ro/r
+        echo KEY >.ssh/id; echo PRIVATE >private/p; ln -s ~/private/p proj/link'
+    runuser -u other -- mkdir -p /home/other/theirs; chmod 755 /home/other
+    echo root >$P/rootonly; chmod 600 $P/rootonly
+    ab create demo >/dev/null; ab port demo add 4101 >/dev/null; ab allow demo @claude >/dev/null; ab create two >/dev/null
+    ab grant demo $P >/dev/null; ab grant demo --ro /home/tester/ro >/dev/null
+    in_ demo 'mkdir -p ~/w'
+    t3 demo 4101 >/dev/null; ab stop demo >/dev/null
+}
+
+files() {
+    echo "== files"
+    ok "check passes" ab check demo
+    ok "reads a granted folder" in_ demo "grep hi $P/a"
+    ok "writes, and the file belongs to me" bash -c "in_ demo 'echo n >$P/new' && [ \$(stat -c %U $P/new) = tester ]"
+    no "read-only folder cannot be written" in_ demo "echo x >/home/tester/ro/x"
+    no "private folder is missing" in_ demo "ls /home/tester/private"
+    no ".ssh is missing" in_ demo "ls /home/tester/.ssh"
+    no "a link out of the project leads nowhere" in_ demo "cat $P/link"
+    no "root-only file in the project stays closed" in_ demo "cat $P/rootonly"
+    no "box two does not see box demo's project" in_ two "ls $P"
+    in_ demo 'echo token >~/login' ; no "box two does not see box demo's home" in_ two 'cat ~/login'
+    ok "a box keeps its own home" in_ demo 'grep token ~/login'
+    no "other people on the computer cannot get in from the side" runuser -u other -- ls /var/lib/agentsandbox/demo/root
+    no "refuses the whole home" ab grant two /home/tester
+    no "refuses /home" ab grant two /home
+    no "refuses .ssh" ab grant two /home/tester/.ssh
+    no "refuses .ssh through a link" bash -c 'me ln -sfn /home/tester/.ssh /home/tester/l; ab grant two /home/tester/l'
+    no "refuses /etc" ab grant two /etc
+    no "refuses /" ab grant two /
+    no "refuses somebody else's folder" ab grant two /home/other/theirs
+    no "refuses a folder another box has" ab grant two $P/sub
+    no "refuses a bad box name" ab create ../x
+    no "refuses a missing folder" ab grant two /home/tester/nope
+
+    local odd="/home/tester/日本 \\040 ä"; me mkdir "$odd"; me touch "$odd/f"
+    ok "odd folder names: grant" bash -c 'ab grant two "$1" && ab run two ls "$1/f"' _ "$odd"
+    ok "odd folder names: revoke" bash -c 'ab revoke two "$1" && ! ab run two ls "$1"' _ "$odd"
+    no "cannot leave setuid programs behind" in_ demo "cp /usr/bin/id $P/s; chmod 4755 $P/s"
+    no "cannot leave setgid programs behind" in_ demo "cp /usr/bin/id $P/s; chmod 2755 $P/s"
+
+    echo "== live changes, seen by a detached grandchild"
+    ab start demo >/dev/null
+    ab run demo bash -c "setsid bash -c '
+        exec 9<$P/a; cd $P/sub
+        while sleep .2; do
+            cat /home/tester/late/f >~/w/late 2>/dev/null
+            cat /proc/self/fd/9 >~/w/fd 2>/dev/null; date +%s%N >~/w/beat
+        done' >/dev/null 2>&1 & sleep 600" >/dev/null 2>&1 &
+    until_ok in_ demo 'test -s ~/w/beat'
+    me bash -c 'mkdir -p ~/late; echo LATE >~/late/f'
+    ab grant demo /home/tester/late >/dev/null
+    ok "a new grant shows up in running processes" until_ok in_ demo 'grep LATE ~/w/late'
+    ab revoke demo $P >/dev/null
+    in_ demo 'cat ~/w/beat' >/tmp/b1; sleep .6; in_ demo 'cat ~/w/beat' >/tmp/b2
+    ok "revoke ends processes that still hold files open" cmp /tmp/b1 /tmp/b2
+    no "the revoked folder is gone" in_ demo "ls $P/a"
+    ok "revoke starts the server again" until_ok systemctl is-active agentsandbox@demo.service
+    ok "my files are still there" grep hi $P/a
+
+    echo "== swapped path"
+    ab grant two /home/tester/outer/inner >/dev/null; ab stop two >/dev/null
+    systemctl stop agentsandbox-prep@two.service agentsandbox-gate@two.socket
+    me bash -c 'cd ~; rmdir outer/inner; ln -s ~/private outer/inner'
+    no "a folder swapped for a link is not followed" in_ two 'cat /home/tester/outer/inner/p'
+    ab grant demo $P >/dev/null
+}
+
+code() { echo "curl -sS -m 12 -o /dev/null -w '%{http_code}' $*"; }
+net() {
+    echo "== network"
+    ab start demo >/dev/null
+    ok "allowed domain works" in_ demo "[ \$($(code https://api.anthropic.com/)) != 000 ]"
+    no "other domain is blocked" in_ demo "$(code https://example.com/)"
+    no "blocked name on the gate's address is blocked" in_ demo "$(code --resolve example.com:443:198.18.0.1 https://example.com/)"
+    no "no TLS name, no way out" in_ demo "$(code -k https://198.18.0.1/)"
+    no "direct address is unreachable" in_ demo "$(code -k https://1.1.1.1/)"
+    no "IPv6 is unreachable" in_ demo "$(code -k 'https://[2606:4700:4700::1111]/')"
+    no "public DNS is unreachable" in_ demo 'python3 -c "
+import socket; s=socket.socket(2,2); s.settimeout(2); s.sendto(b\"x\"*20,(\"8.8.8.8\",53)); s.recv(9)"'
+    no "a name with smuggled data is not looked up" in_ demo 'getent hosts c2VjcmV0.example.com'
+    ok "blocked names are in the log" bash -c 'box log demo | grep "BLOCK example.com"'
+    ok "used domains are in the log" bash -c 'box log demo | grep "OK api.anthropic.com sent="'
+
+    ab run demo bash -c 'while sleep .3; do curl -sS -m 5 -o /dev/null https://example.com/ && touch ~/w/net; done' >/dev/null 2>&1 &
+    sleep 1; ab allow demo example.com >/dev/null
+    ok "allow works in a running process" until_ok in_ demo 'test -e ~/w/net'
+    ok "http is redirected to https" in_ demo 'curl -sSI -m 8 http://example.com/x | grep -i "location: https://example.com/x"'
+    # A long connection must end when its domain is taken away.
+    ab run demo bash -c 'sleep 60 | { openssl s_client -quiet -connect example.com:443 -servername example.com; date >~/w/cut; }' >/dev/null 2>&1 &
+    sleep 2; no "connection is open" in_ demo 'test -e ~/w/cut'
+    # A half-open connection must not get in the way of cutting the others.
+    ab run demo python3 -c 'import socket,time; s=socket.create_connection(("198.18.0.1",443)); time.sleep(60)' >/dev/null 2>&1 &
+    sleep 2; ab deny demo example.com >/dev/null
+    ok "deny cuts open connections" bash -c 'until box log demo | grep "CUT example.com"; do sleep .2; ((n++ < 40)) || exit 1; done'
+    ok "and the program notices" until_ok in_ demo 'test -e ~/w/cut'
+    no "deny blocks again" in_ demo "$(code https://example.com/)"
+
+    echo "127.0.0.1 inner.example.net" >>/etc/hosts
+    ab allow demo inner.example.net >/dev/null
+    python3 -m http.server 443 --bind 127.0.0.1 >/dev/null 2>&1 & srv=$!
+    no "a name that points at this computer is refused" in_ demo "$(code -k https://inner.example.net/)"
+    ok "and logged" bash -c 'box log demo | grep "BLOCK inner.example.net (no public address)"'
+    # Home networks with IPv6 have public addresses.
+    ip addr add 2a02:810a:1234::5/64 dev eth0 nodad 2>/dev/null; ip addr add 11.22.33.44/32 dev lo
+    printf '2a02:810a:1234::5 v6.example.net\n11.22.33.44 v4.example.net\n' >>/etc/hosts
+    ab allow demo v6.example.net v4.example.net >/dev/null
+    no "this computer's public IPv6 address is refused" in_ demo "$(code -k https://v6.example.net/)"
+    no "this computer's public IPv4 address is refused" in_ demo "$(code -k https://v4.example.net/)"
+    ok "and logged" bash -c 'box log demo | grep "BLOCK v4.example.net (no public address)"'
+    python3 -m http.server 9911 --bind 127.0.0.1 >/dev/null 2>&1 & srv2=$!
+    sleep .5; no "services on this computer are unreachable" in_ demo "$(code http://127.0.0.1:9911/)"
+    kill $srv $srv2; ab deny demo inner.example.net >/dev/null
+
+    ab net demo open >/dev/null; ok "open mode reaches any website" in_ demo "$(code https://example.org/)"
+    no "open mode still refuses private addresses" in_ demo "$(code -k https://inner.example.net/)"
+    ab net demo locked >/dev/null; no "locked again" in_ demo "$(code https://example.org/)"
+    no "refuses *.com" ab allow demo '*.com'
+    no "refuses a line break in a domain" ab allow demo $'a.com\nb.com'
+
+    ab port demo add 8123 >/dev/null
+    ab run demo python3 -m http.server 8123 --bind 127.0.0.1 --directory $P/sub >/dev/null 2>&1 &
+    ok "dev server in the box is reachable from here" until_ok curl -sSf -m 3 http://127.0.0.1:8123/
+    no "but not from the other box" in_ two "$(code http://127.0.0.1:8123/)"
+    ab port demo remove 8123 >/dev/null; no "closed port is closed" curl -sS -m 3 http://127.0.0.1:8123/
+}
+
+life() {
+    echo "== T3 Code and lifecycle"
+    ab start demo >/dev/null
+    ok "T3 Code answers" until_ok curl -sSf -m 3 http://127.0.0.1:4101/
+    ok "under its own name" curl -sSf -m 3 --resolve demo.localhost:4101:127.0.0.1 http://demo.localhost:4101/
+    ok "listens on this computer only" bash -c '! ss -Hltn | grep -E ":4101" | grep -v 127.0.0.1'
+    no "box two cannot reach box demo's T3 Code" in_ two "$(code http://127.0.0.1:4101/)"
+    ok "a second command talks to the first" bash -c 'ab run demo t3 pair | grep "^Pairing URL: http://demo.localhost:4101/"'
+    ok "sandbox of the server equals the shell's" bash -c '
+        p=$(systemctl show -P MainPID agentsandbox@demo); c=$(pgrep -P $p | head -1)
+        for x in $p $c; do grep -q "Seccomp:.2" /proc/$x/status && grep -q "CapBnd:.0000000000000000" /proc/$x/status &&
+            [ $(stat -c %U /proc/$x) = agentsandbox-demo ] && ! test -e /proc/$x/root/home/tester/private; done'
+    # Orphans must be collected, not pile up.
+    ab run demo bash -c 'for i in 1 2 3 4 5; do (setsid sleep .1 &) ; done; sleep 1; ! ps -eo stat | grep Z' >/dev/null
+    ok "no zombies" test $? = 0
+    kill -9 "$(systemctl show -P MainPID agentsandbox@demo)"
+    ok "comes back after a crash" bash -c 'sleep 3; until_ok curl -sSf -m 3 http://127.0.0.1:4101/'
+    ab run demo sleep 777 >/dev/null 2>&1 & sleep 1
+    ab stop demo >/dev/null; sleep 1; no "stop ends shells too" pgrep -f 'sleep 77[7]'
+    no "stopped server is gone" curl -sS -m 3 http://127.0.0.1:4101/
+    ab grant demo /home/tester/private >/dev/null
+    no "remove asks first" ab remove demo
+    ok "remove" ab remove demo --yes
+    ok "remove keeps my project" grep hi $P/a
+    ok "remove keeps a folder that was still granted" grep PRIVATE /home/tester/private/p
+    ok "remove leaves nothing behind" bash -c '! ls -d /var/lib/agentsandbox/demo /etc/agentsandbox/demo.json /etc/systemd/system/*demo* 2>/dev/null && ! getent passwd agentsandbox-demo'
+    ok "the other box still works" in_ two true
+}
+
+link() {
+    echo "== linked settings"
+    S=/home/tester/.config/prog; I=/home/agent/.config/prog; export S I
+    me bash -c 'mkdir -p ~/.config/prog/sub ~/.config/keys ~/.config/gh ~/.config/own ~/.local/share/prog ~/.ssh
+        echo "{\"model\":\"one\",\"apiKey\":\"{file:~/.key}\",\"a\":\"Bearer {env:TOKEN}\"}" >~/.config/prog/conf
+        chmod 600 ~/.config/prog/conf; ln -s ~/private/p ~/.config/prog/away; ln -s conf ~/.config/prog/near
+        echo "{\"Authorization\": \"Bearer abcdefgh12345678ZZZZ\"}" >~/.config/keys/conf'
+    ok "link, and links that lead out are named" bash -c 'o=$(ab link demo $S) && grep "$S/away" <<<"$o" && ! grep near <<<"$o"'
+    ok "a program finds it in its own home" in_ demo 'grep one ~/.config/prog/conf'
+    ok "a second box can share it" bash -c 'ab link two $S && in_ two "grep one ~/.config/prog/conf"'
+    ok "changes show up" bash -c 'me sed -i s/one/changed/ $S/conf; in_ demo "grep changed ~/.config/prog/conf" && in_ two "grep changed ~/.config/prog/conf"'
+    no "cannot be changed" in_ demo 'echo x >>~/.config/prog/conf'
+    no "nothing can be added" in_ demo 'echo x >~/.config/prog/new'
+    no "nor by its other name" in_ demo "echo x >$S/new"
+    no "nor deleted" in_ demo 'rm -f ~/.config/prog/near'
+    no "nor its permissions" in_ demo 'chmod 777 ~/.config/prog/conf'
+    ok "the rest of .config belongs to the box" in_ demo 'echo x >~/.config/mine'
+    no "a link out of it leads nowhere" in_ demo 'cat ~/.config/prog/away'
+    no "the rest of my .config is missing" in_ demo 'ls /home/tester/.config/keys'
+    ok "check passes" ab check demo
+    ok "list shows it" bash -c 'ab list | grep "link     ~/.config/prog (read only)"'
+    ok "linking twice is fine" ab link demo $S
+    in_ demo 'rm ~/.config/prog'
+    ok "and repairs a link the box deleted" bash -c 'ab link demo $S; in_ demo "cat ~/.config/prog/conf"'
+
+    ok "keys are found, but not shown" bash -c 'o=$(ab link demo /home/tester/.config/keys 2>&1); [ $? = 1 ] && grep "keys/conf, line 1" <<<"$o" && ! grep abcdefgh <<<"$o"'
+    no "and stay out of the box" in_ demo 'ls ~/.config/keys/ || ls /home/tester/.config/keys'
+    ok "--yes links them anyway" bash -c 'ab link demo /home/tester/.config/keys --yes && ab unlink demo /home/tester/.config/keys'
+    for d in .ssh .config .config/gh .local .local/share/prog . ..; do no "refuses ~/$d" ab link demo "/home/tester/$d" --yes; done
+    no "refuses /etc" ab link demo /etc --yes
+    no "refuses a private folder under another name" bash -c 'me ln -sfn /home/tester/.ssh /home/tester/.config/x; ab link demo /home/tester/.config/x --yes'
+    me bash -c 'cd ~; mkdir -p dot/claude .config/door .config/repo/.git; ln -s ~/dot/claude .claude
+        python3 -c "import socket;socket.socket(socket.AF_UNIX).bind(\".config/door/s\")"
+        echo "url = https://ghp_abcdefghijklmnop1234@github.com/x" >.config/repo/.git/config'
+    no "refuses a private folder that is kept elsewhere" ab link demo /home/tester/dot/claude --yes
+    no "and the folder around it" ab link demo /home/tester/dot --yes
+    ok "refuses a folder with a socket in it" bash -c 'ab link demo /home/tester/.config/door --yes 2>&1 | grep "door/s"'
+    ok "finds a key in a Git address" bash -c 'ab link demo /home/tester/.config/repo 2>&1 | grep "config, line 1"'
+    in_ demo "ln -s /home/tester/private $P/swapped"
+    no "a box cannot redirect a later link" ab link two $P/swapped --yes
+    ok "a replaced folder is noticed" bash -c 'me mv $S $S.old; me mkdir $S; ab link demo $S 2>&1 | grep "First: box unlink"; r=$?; me rmdir $S; me mv $S.old $S; exit $r'
+    ok "a folder missing at the start can be linked again" bash -c 'ab stop two; systemctl stop agentsandbox-prep@two; me mv $S $S.old
+        ab run two true; me mv $S.old $S; ab link two $S && in_ two "cat ~/.config/prog/conf"'
+    no "refuses a file" ab link demo $S/conf
+    no "refuses a folder inside a linked one" ab link demo $S/sub
+    no "refuses a folder that a box may change" ab link two $P/sub
+    me mkdir -p /home/tester/plain; ab link two /home/tester/plain >/dev/null
+    no "and granting one that is linked" ab grant demo /home/tester/plain
+    ok "a folder kept elsewhere appears under its short name" bash -c 'me mkdir -p /home/tester/dot/a; me touch /home/tester/dot/a/f
+        me ln -sfn /home/tester/dot/a /home/tester/.config/a; ab link demo /home/tester/.config/a && in_ demo "ls ~/.config/a/f" &&
+        ab unlink demo /home/tester/.config/a && ! in_ demo "ls -d ~/.config/a"'
+
+    in_ demo 'mkdir -p ~/.config/own; echo box >~/.config/own/f'
+    ab link demo /home/tester/.config/own >/dev/null
+    no "the box's own folder steps aside" in_ demo 'ls ~/.config/own/f'
+    ok "and comes back" bash -c 'ab unlink demo /home/tester/.config/own; in_ demo "grep box ~/.config/own/f"'
+    # Full disk: the settings of the boxes are on a tiny, full one for a moment.
+    ab stop demo >/dev/null; cp -a /etc/agentsandbox /tmp/conf; mount -t tmpfs -o size=64k none /etc/agentsandbox
+    cp -a /tmp/conf/. /etc/agentsandbox/; cat /dev/zero >/etc/agentsandbox/fill 2>/dev/null
+    ok "a full disk does not keep the folder in the box" bash -c 'ab unlink demo $S 2>&1 | grep "could not be saved" && ! ls -d /var/lib/agentsandbox/demo/root$S'
+    no "and a link that cannot be saved is undone" ab link demo /home/tester/.config/own
+    ok "completely" bash -c '! grep -r config/own /proc/self/mountinfo && [ -z "$(ls /etc/agentsandbox/*.tmp 2>/dev/null)" ]'
+    umount /etc/agentsandbox; systemctl stop agentsandbox-prep@demo
+    # A box that wants the computer to write somewhere else.
+    in_ demo "mv ~/.config ~/c; ln -s $P ~/.config"
+    no "a prepared link in the box's home is not followed" ab link demo /home/tester/.config/own
+    ok "nothing was written there" bash -c "! ls -d $P/own"
+    ok "unlink still takes the folder away" bash -c 'ab unlink demo $S; ! in_ demo "ls $S/conf"'
+    in_ demo 'rm ~/.config; mv ~/c ~/.config'
+
+    ab run two bash -c 'exec 9<~/.config/prog/conf; sleep 555' >/dev/null 2>&1 & sleep 1
+    ab unlink two $S >/dev/null
+    no "unlink ends programs that hold files open" pgrep -f 'sleep 55[5]'
+    no "and the folder is gone" in_ two "ls ~/.config/prog || ls $S"
+    no "unlink needs a linked folder" ab unlink two $S
+    python3 -c 'import json; p="/etc/agentsandbox/demo.json"; c=json.load(open(p)); del c["links"]; json.dump(c, open(p, "w"))'
+    ok "a box from before links existed still works" bash -c 'ab list && ab link demo $S && in_ demo "cat ~/.config/prog/conf"'
+    ok "remove a box with a link" ab remove demo --yes
+    ok "my settings are intact" bash -c 'grep changed $S/conf && test -d $S/sub'
+}
+
+# Any command, without T3 Code. Box two starts nothing by itself.
+cmds() {
+    echo "== any command"
+    Q=/home/tester/other; me mkdir -p $Q/sub; ab grant two $Q >/dev/null
+    ok "a new box reaches no website" bash -c "! in_ two '$(code https://api.anthropic.com/)'"
+    no "start needs a command the first time" ab start two
+    ok "starts in the current folder" bash -c "cd $Q/sub && [ \"\$(ab run two pwd)\" = $Q/sub ]"
+    ok "or in the box's home" bash -c 'cd /home/tester/private && [ "$(ab run two pwd)" = /home/agent ]'
+    # shellcheck disable=SC2016
+    ok "arguments arrive unchanged" bash -c '[ "$(ab run two printf "%s|" "a  b" "\$HOME" %n "x;y" "" -- --background "é\"")" = "a  b|\$HOME|%n|x;y||--|--background|é\"|" ]'
+    ok "a leading -- is fine too" ab run two -- true
+    ok "exit code comes back" bash -c 'ab run two sh -c "exit 7"; [ $? = 7 ]'
+    ok "input and output can be piped" bash -c '[ "$(echo abc | ab run two tr a-c A-C)" = ABC ]'
+    ok "errors stay separate" bash -c '[ -z "$(ab run two sh -c "echo e >&2" 2>/dev/null)" ]'
+    ok "a missing program is explained" bash -c 'ab run two nosuchthing 2>&1 | grep "cannot run nosuchthing"'
+    ok "exit code 127 for it" bash -c 'ab run two nosuchthing 2>/dev/null; [ $? = 127 ]'
+    no "no command, no run" ab run two
+    ok "git works" bash -c "cd $Q && ab run two git init -q . && ab run two git status"
+    ok "npm works" bash -c "cd $Q/sub && ab run two npm init -y"
+    ok "a program installed in the box's home is found" bash -c 'ab run two sh -c "mkdir -p ~/.local/bin; cp /usr/bin/true ~/.local/bin/mine" && ab run two mine'
+    ok "terminal programs get a terminal" bash -c 'python3 -c "import pty; pty.spawn([\"runuser\", \"-u\", \"tester\", \"--\", \"box\", \"run\", \"two\", \"tty\"])" | grep /dev/'
+    ok "programs end quietly when nobody reads on" bash -c '[ -z "$(ab run two sh -c "yes | head -1 >/dev/null" 2>&1)" ]'
+    ok "Ctrl-C ends the command" python3 /src/tests/terminal.py ctrl-c
+    ok "a terminal has job control, Ctrl-C there ends only the command" python3 /src/tests/terminal.py shell
+    ok "closing the window ends the command" python3 /src/tests/terminal.py close
+    (cd $Q || exit; timeout -s INT 3 runuser -u tester -- box run two sleep 779 </dev/null | cat)
+    no "an interrupted command in a pipe ends too" pgrep -f 'sleep 77[9]'
+    ok "ending box at any moment ends the command, quickly" python3 /src/tests/terminal.py early
+    ok "shell opens a terminal" bash -c 'echo "echo in-\$AGENTSANDBOX" | ab shell two | grep in-two'
+
+    echo "== background jobs"
+    ab port two add 8124 >/dev/null
+    job=$(cd $Q/sub && ab run two --background python3 -u -m http.server 8124 --bind 127.0.0.1 | grep -oP 'job \K[0-9a-f]{6}')
+    export job
+    ok "a job keeps running, its port is reachable" until_ok curl -sSf -m 3 http://127.0.0.1:8124/
+    ok "jobs lists it" bash -c 'ab jobs two | grep "$job  python3 -u -m http.server 8124"'
+    ok "list counts it" bash -c 'ab list | grep "1 running, see"'
+    ok "output shows what it printed" until_ok bash -c 'ab output two $job | grep "GET / HTTP"'
+    ok "output drops terminal tricks" bash -c 'j=$(ab run -b two printf "\033]0;evil\007\033[31mred\033[0m\010\n" | grep -oP "job \K\w+"); until_ok bash -c "ab output two $j | grep red"; ab output two $j | grep -v systemd | grep -qx red'
+    ok "a job has the same sandbox" bash -c 'p=$(systemctl show -P MainPID agentsandbox-job-two-$job); grep -q "Seccomp:.2" /proc/$p/status &&
+        grep -q "CapBnd:.0000000000000000" /proc/$p/status && [ $(stat -c %U /proc/$p) = agentsandbox-two ] && ! test -e /proc/$p/root/home/tester/private'
+    no "a made-up job is refused" ab stop two '../../x'
+    ok "stop ends one job" ab stop two "$job"
+    no "it is gone" curl -sS -m 3 http://127.0.0.1:8124/
+    ab run two --background sleep 778 >/dev/null; ab revoke two $Q >/dev/null
+    no "revoke ends jobs" pgrep -f 'sleep 77[8]'
+    ab grant two $Q >/dev/null
+    ab port two add 8125 >/dev/null
+    python3 -m http.server 8125 --bind 127.0.0.1 >/dev/null 2>&1 & srv=$!; sleep .5
+    ok "a port in use here does not block commands" ab run two true
+    ok "but there is a warning" bash -c 'ab run two true 2>&1 | grep "8125 is already in use"'
+    kill $srv; ab port two remove 8125 >/dev/null
+
+    no "output of a made-up job is an error" ab output two ffffff
+    ab run -b two sleep 776 >/dev/null
+    ok "changing to read only says what it ended" bash -c 'ab grant two --ro /home/tester/other | grep "ended: 1"'
+    ab grant two $Q >/dev/null
+
+    echo "== start"
+    ok "keeps any command running" bash -c "cd $Q/sub && ab start two python3 -u -m http.server 8124 --bind 127.0.0.1"
+    me touch $Q/sub/marker
+    ok "in the folder where it was started" until_ok bash -c 'curl -sSf -m 3 http://127.0.0.1:8124/ | grep marker'
+    ok "output without a job shows it" bash -c 'ab output two | grep "GET / HTTP"'
+    ok "list shows it" bash -c 'ab list | grep "start    python3 -u -m http.server 8124"'
+    ab stop two >/dev/null; no "stop ends it and closes its port" bash -c 'ss -Hltn | grep :8124'
+    ok "start without a command runs the last one" bash -c 'ab start two && until_ok curl -sSf -m 3 http://127.0.0.1:8124/'
+    ab port two add 8126 >/dev/null
+    ok "start with another command replaces it" ab start two python3 -m http.server 8126 --bind 127.0.0.1
+    ok "the new one answers" until_ok curl -sSf -m 3 http://127.0.0.1:8126/
+    no "the old one is gone" curl -sSf -m 3 http://127.0.0.1:8124/
+    ab stop two >/dev/null
+    python3 -m http.server 8126 --bind 127.0.0.1 >/dev/null 2>&1 & srv=$!; sleep .5
+    no "start fails if a port is taken" ab start two
+    kill $srv
+    ab start two nosuchthing >/dev/null; sleep 4
+    ok "a missing program is not retried forever" bash -c '[ "$(systemctl show -P NRestarts agentsandbox@two)" = 0 ]'
+
+    echo "== at the same moment"
+    me bash -c 'for i in $(seq 12); do mkdir -p ~/many/$i; echo S >~/many/$i/f; done'
+    for i in $(seq 12); do ab grant two /home/tester/many/$i >/dev/null; done
+    bad=0
+    for i in 12 11 10 9 8 7; do
+        ab stop two >/dev/null; systemctl stop agentsandbox-prep@two
+        ab run two true & sleep 0.$((i * 4 % 10)); ab revoke two /home/tester/many/$i >/dev/null || bad=1; wait $!
+        ! in_ two "cat /home/tester/many/$i/f" 2>/dev/null || bad=1
+    done
+    ok "revoke while the box starts" test $bad = 0
+    in_ two 'mkdir ~/big; cd ~/big; for i in $(seq 300); do mkdir $i; (cd $i; seq 200 | xargs touch); done'
+    (while sleep .05; do ab run two true || break; done) >/dev/null 2>&1 & loop=$!
+    ok "remove while commands are started" ab remove two --yes
+    wait $loop
+    ok "projects are intact" bash -c 'grep S /home/tester/many/1/f && test -e /home/tester/other/sub/marker'
+    ok "nothing left behind" bash -c '! ls -d /var/lib/agentsandbox/two /etc/agentsandbox/two.json /etc/systemd/system/*two* 2>/dev/null'
+}
+
+# Before a restart of the container, and after it.
+before_reboot() { me bash -c 'mkdir -p ~/.config/prog; echo one >~/.config/prog/conf'; ab link demo /home/tester/.config/prog; ab start demo >/dev/null; }
+after_reboot() {
+    echo "== after a reboot"
+    ok "the box started by itself" until_ok curl -sSf -m 3 http://127.0.0.1:4101/
+    ok "folders are back" in_ demo "grep hi $P/a"
+    no "read-only is still read-only" in_ demo "echo x >/home/tester/ro/x"
+    ok "linked settings are back" in_ demo 'grep one ~/.config/prog/conf'
+    ok "check passes" ab check demo
+    ok "no failed services" bash -c '[ -z "$(systemctl --failed --no-legend "agentsandbox*")" ]'
+}
+
+if [ $# = 0 ]; then set -- files net life cmds link; fi
+[ "$1" = after_reboot ] || setup
+for s; do $s; done
+echo; echo "$pass passed, $fail failed"; exit $((fail > 0))
