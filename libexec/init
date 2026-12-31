@@ -1,4 +1,6 @@
 #!/usr/bin/python3 -I
+# Copyright 2026 Yanone
+# SPDX-License-Identifier: GPL-3.0-or-later
 """First process of a box: runs one command and collects orphaned processes,
 which would otherwise pile up as zombies.
 

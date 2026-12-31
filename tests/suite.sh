@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright 2026 Yanone
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Runs as root inside the test container. Suites: files net life cmds link
 # Needs internet access for the net suite.
 cd /

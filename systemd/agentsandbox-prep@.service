@@ -1,3 +1,5 @@
+# Copyright 2026 Yanone
+# SPDX-License-Identifier: GPL-3.0-or-later
 [Unit]
 Description=agentsandbox %i: network namespace and folder grants
 # Starting and stopping a box often is fine.

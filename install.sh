@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright 2026 Yanone
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Installs agentsandbox. Run it again to update. It changes no boxes.
 set -euo pipefail
 [ "$(id -u)" = 0 ] || exec sudo -- "$(realpath "$0")" "$@"

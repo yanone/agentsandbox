@@ -1,4 +1,6 @@
 #!/usr/bin/python3 -I
+# Copyright 2026 Yanone
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Runs inside a box and reports what a program in there can reach.
 Called by `box check`, which does the judging. Arguments: folders that
 must not be visible."""

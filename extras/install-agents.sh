@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright 2026 Yanone
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Installs or updates coding agents for all boxes, from their makers.
 # Usage: ./install-agents.sh [claude] [codex] [antigravity]   (default: all)
 set -euo pipefail

@@ -300,3 +300,7 @@ tests/run.sh files|net|life|cmds|link|reboot    # one suite
 ```
 
 They run on Fedora 45 in a privileged container. Not covered there: SELinux, a graphical desktop, and agents that are logged in. Run `box check` on the real computer.
+
+## License
+
+Copyright 2026 Yanone. agentsandbox is free software under the [GNU General Public License](LICENSE), version 3 or any later version. It comes without any warranty. Programs you run in a box aren’t affected by this license.

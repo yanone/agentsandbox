@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright 2026 Yanone
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Tests agentsandbox in a container with its own systemd. The container needs full
 # privileges, so run this only with code you trust.
 # Usage: tests/run.sh [files|net|life|cmds|link|reboot]   (default: all)

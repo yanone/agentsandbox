@@ -1,3 +1,5 @@
+# Copyright 2026 Yanone
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Uses `box run` and `shell` on a real terminal, as root in the test container."""
 import os
 import pty

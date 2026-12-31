@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright 2026 Yanone
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Installs one fixed version of the T3 Code server for all boxes.
 # Usage: ./install-t3.sh [VERSION]
 # Update on purpose: change the version and the checksums below, or pass a

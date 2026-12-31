@@ -1,3 +1,5 @@
+# Copyright 2026 Yanone
+# SPDX-License-Identifier: GPL-3.0-or-later
 FROM fedora:45
 RUN dnf -y install --setopt=install_weak_deps=False systemd dbus-broker util-linux iproute shadow-utils sudo python3 openssl \
     curl git nodejs nodejs-npm procps-ng diffutils findutils tar gzip glibc-langpack-en ca-certificates && dnf clean all

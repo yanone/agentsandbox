@@ -1,3 +1,5 @@
+# Copyright 2026 Yanone
+# SPDX-License-Identifier: GPL-3.0-or-later
 # One box, with the command chosen by `box start`.
 # `box run` and `shell` read the sandbox settings from this same file, so
 # there is only one definition of the sandbox.
