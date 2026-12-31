@@ -54,7 +54,7 @@ Only here for T3 Code and coding agents? Go to the [complete setup](#complete-se
 3. **It needs its websites:** `box allow`. If you don’t know which, run the program, then look at what was blocked:
 
    ```sh
-   box log website                       # BLOCK api.example.com …
+   box log website                       # 2026-12-31 17:05:12  BLOCK api.example.com
    box allow website api.example.com
    ```
 
@@ -227,7 +227,8 @@ box deny $BOX storage.googleapis.com
 | `box allow BOX WEBSITE…` | Let it reach websites. `example.com` is only that name, `*.example.com` its subdomains. |
 | `box deny BOX WEBSITE…` | Take them away, and cut open connections. |
 | `box net BOX open` / `locked` | Allow all public websites for a while / only the allowed ones again. |
-| `box log BOX [-f]` | Show blocked and used websites, and how much was sent. |
+| `box log BOX [-f]` | Show blocked and used websites, when, and how much was sent. `OK` appears when a connection ends. |
+| `box log BOX --clear` | Start with an empty log. Older lines stay in the system log. |
 | `box port BOX add` / `remove PORT` | Open or close a port of the box on this computer. |
 | **Running** | |
 | `box run BOX COMMAND…` | Run a command in the current folder. With `--background`, don’t wait for it. |

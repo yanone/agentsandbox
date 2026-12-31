@@ -119,6 +119,7 @@ class Gate:
                 c = json.load(f)
             self.domains, self.open = list(c["domains"]), c["net"] == "open"
             self.stamp = stamp
+            self.logged.clear()  # After `box log --clear`, blocked names must show up again.
         except (OSError, ValueError, KeyError) as e:
             print(f"ERROR config unreadable, blocking everything: {type(e).__name__}", flush=True)
             self.domains, self.open, self.stamp = [], False, None

@@ -106,6 +106,7 @@ net() {
 import socket; s=socket.socket(2,2); s.settimeout(2); s.sendto(b\"x\"*20,(\"8.8.8.8\",53)); s.recv(9)"'
     no "a name with smuggled data is not looked up" in_ demo 'getent hosts c2VjcmV0.example.com'
     ok "blocked names are in the log" bash -c 'box log demo | grep "BLOCK example.com"'
+    ok "log lines start with the local time" bash -c 'box log demo | tail -1 | grep -E "^$(date +%Y-%m-%d) [0-9:]{8}  [A-Z]+ "'
     ok "used domains are in the log" bash -c 'box log demo | grep "OK api.anthropic.com sent="'
 
     ab run demo bash -c 'while sleep .3; do curl -sS -m 5 -o /dev/null https://example.com/ && touch ~/w/net; done' >/dev/null 2>&1 &
@@ -137,6 +138,12 @@ import socket; s=socket.socket(2,2); s.settimeout(2); s.sendto(b\"x\"*20,(\"8.8.
     python3 -m http.server 9911 --bind 127.0.0.1 >/dev/null 2>&1 & srv2=$!
     sleep .5; no "services on this computer are unreachable" in_ demo "$(code http://127.0.0.1:9911/)"
     kill $srv $srv2; ab deny demo inner.example.net >/dev/null
+    in_ demo "$(code https://afterwards.example.com/)" >/dev/null 2>&1
+    ab stop demo >/dev/null; ab log demo --clear >/dev/null  # An earlier test still runs a loop.
+    ok "a cleared log is empty" bash -c '[ -z "$(ab log demo)" ]'
+    no "new lines are still logged" in_ demo "$(code https://afterwards.example.com/)"
+    ok "and only those are shown" bash -c 'o=$(ab log demo) && grep "BLOCK afterwards.example.com" <<<"$o" && [ "$(wc -l <<<"$o")" = 1 ]'
+    ok "following shows them too" bash -c 'timeout 3 box log demo -f | grep "BLOCK afterwards.example.com"'
 
     ab net demo open >/dev/null; ok "open mode reaches any website" in_ demo "$(code https://example.org/)"
     no "open mode still refuses private addresses" in_ demo "$(code -k https://inner.example.net/)"

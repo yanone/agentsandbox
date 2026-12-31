@@ -1010,9 +1010,24 @@ def cmd_output(a):
 
 
 def cmd_log(a):
-    load(a.name)
-    cmd = ["journalctl", "-o", "cat", "-u", f"agentsandbox-gate@{a.name}.service", "-t", "gate"]
-    return subprocess.run(cmd + (["-f"] if a.follow else ["-n", "200", "--no-pager"])).returncode
+    if a.clear:
+        with lock():
+            c = load(a.name)
+            c["log_from"] = time.time_ns() // 1000
+            save(c)
+        print(f"The log of box “{a.name}” starts empty from now on.")
+        return
+    # The system log cannot delete the lines of one box, so older ones are skipped.
+    start = load(a.name).get("log_from", 0)
+    cmd = ["journalctl", "-q", "-o", "json", "-u", f"agentsandbox-gate@{a.name}.service", "-t", "gate",
+           f"--since=@{start // 10**6}", "-n", "200", "-f" if a.follow else "--no-pager"]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace") as p:
+        for line in p.stdout:
+            entry = json.loads(line)
+            when = int(entry["__REALTIME_TIMESTAMP"])
+            if when >= start:
+                clock = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(when / 10**6))
+                print(f"{clock}  {printable(str(entry.get('MESSAGE', '')))}", flush=True)
 
 
 def cmd_check(a):
@@ -1128,7 +1143,8 @@ def main():
     add("start", cmd_start, "keep a command running, also after a reboot; without COMMAND the last one again", box,
         words)
     add("stop", cmd_stop, "stop everything in a box, or one background job", box, job)
-    add("log", cmd_log, "show blocked and used domains", box, follow, locked=False)
+    add("log", cmd_log, "show blocked and used domains, with the time", box, follow,
+        (["--clear"], {"action": "store_true", "help": "forget everything logged so far"}), locked=False)
     add("check", cmd_check, "test from the inside what a box can reach", box, locked=False)
     add("_up", cmd_up, None, box, locked=False)
     add("_down", cmd_down, None, box, locked=False)
