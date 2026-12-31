@@ -264,7 +264,7 @@ Names with `@` are ready-made lists of websites, nothing more: `@claude` `@codex
 
 **Everything else is closed.** No admin rights, no new privileges, no namespaces, filtered system calls, no access to the desktop, D-Bus or Docker. Each box has a made-up machine ID and host name. Serial numbers, disks, security chip, network hardware and programs outside the box are hidden.
 
-**systemd does the work.** One file, `systemd/agentsandbox@.service`, defines the sandbox for all commands. `box` itself only runs when you call it; it needs `sudo` to mount folders and start boxes. SELinux can stay on, but agentsandbox has no SELinux rules of its own.
+**systemd does the work.** One file, `systemd/agentsandbox@.service`, defines the sandbox for all commands. `box` itself only runs when you call it; it needs `sudo` to mount folders and start boxes. SELinux can stay on, see [below](#how-is-this-different-from-selinux).
 
 | Where | What |
 |---|---|
@@ -300,6 +300,24 @@ tests/run.sh files|net|life|cmds|link|reboot    # one suite
 ```
 
 They run on Fedora 45 in a privileged container. Not covered there: SELinux, a graphical desktop, and agents that are logged in. Run `box check` on the real computer.
+
+## How is this different from SELinux?
+
+SELinux is a part of the Linux kernel that Fedora turns on by default. It gives every program and every file a label, and rules say which program labels may use which file labels. It mainly protects the *system* from its services: a hacked web server can’t read your home folder.
+
+It doesn’t protect *your files* from *your programs*. On a normal Fedora desktop, everything you start yourself, including a coding agent, runs with a label that SELinux hardly restricts.
+
+| | SELinux | agentsandbox |
+|---|---|---|
+| **Basic idea** | Everything is there, rules forbid access | Only what you granted is there |
+| **Made for** | Rules for the whole system, usually written by the distribution | One box per project, set up by you |
+| **Giving access to a folder** | Write rules and change the labels of the files | `box grant`, also while a program runs |
+| **Websites** | Knows ports and network labels, but not website names | Allows single websites by name |
+| **If a program gets around it** | It needs a hole in the kernel or in the rules | It needs a hole in the kernel, systemd or `box` |
+
+You could write SELinux rules that lock up an agent, but they would be a lot of work for each project, and you’d still need a website filter.
+
+**Use both.** Leave SELinux on: it keeps protecting the rest of the system, and agentsandbox doesn’t replace it. agentsandbox has no SELinux rules of its own yet. They could become a second wall around each box.
 
 ## License
 
