@@ -1,7 +1,7 @@
 #!/bin/bash
 # Copyright 2026 Yanone
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Runs as root inside the test container. Suites: files net life cmds link
+# Runs as root inside the test container. Suites: files net life cmds link ssh
 # Needs internet access for the net suite.
 cd /
 pass=0 fail=0
@@ -405,11 +405,108 @@ s=socket.socket(socket.AF_UNIX); s.bind(os.path.expanduser(\"~/s\")); s.listen()
     ok "remove while commands are started" ab remove two --yes
     wait $loop
     ok "projects are intact" bash -c 'grep S /home/tester/many/1/f && test -e /home/tester/other/sub/marker'
-    ok "nothing left behind" bash -c '! ls -d /var/lib/agentsandbox/two /etc/agentsandbox/two.json /etc/systemd/system/*two* 2>/dev/null'
+    ok "nothing left behind" bash -c '! ls -d /var/lib/agentsandbox/two /etc/agentsandbox/two.json /etc/systemd/system/*[@-]two[-.]* 2>/dev/null'
+}
+
+ssh_() {
+    echo "== ssh"
+    D=/home/other/k; export D
+    runuser -u other -- bash -c 'mkdir -p ~/k; for k in a b; do ssh-keygen -q -t ed25519 -N "" -C "key $k" -f ~/k/$k; done'
+    # From a user who is nobody in particular, as if from another computer. KEY COMMAND...
+    con() { local k=$1; shift; runuser -u other -- timeout 20 ssh -n -p 2201 -i $D/$k -o IdentitiesOnly=yes -o BatchMode=yes -o LogLevel=ERROR \
+        -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$D/known "${O[@]}" agent@"$(hostname -I | cut -d" " -f1)" "$@"; }
+    export -f con
+    ok "off at first" bash -c 'ab ssh demo | grep "cannot be reached" && ! ss -Hltn | grep :2201'
+    no "refuses a private key" bash -c 'ab ssh demo add "$(cat $D/a)"'
+    no "refuses nonsense" ab ssh demo add hello
+    no "refuses a second line" bash -c 'ab ssh demo add "$(cat $D/a.pub)"$'"'\\n'"'"$(cat $D/b.pub)"'
+    no "refuses options before the key" bash -c 'ab ssh demo add "command=\"x\" $(cat $D/a.pub)"'
+    ok "a key can be added" bash -c 'ab ssh demo add "$(cat $D/a.pub)" | tee /tmp/added | grep "ssh -a -x -p 2201 agent@"'
+    ok "the box need not be running" bash -c '[ -z "$(systemctl list-units --no-legend "agentsandbox-ssh-demo@*")" ] && [ "$(con a whoami)" = agent ]'
+    ok "the fingerprint is the right one" bash -c 'grep "$(ssh-keygen -lf $D/known | head -1 | cut -d" " -f2)" /tmp/added'
+    no "another key is refused" con b true
+    ok "no login with a password" bash -c 'O=(-o PubkeyAuthentication=no); con a true 2>&1 | grep "Permission denied (publickey)"'
+    ok "sees granted folders" con a "grep hi $P/a"
+    no "and no others" con a "ls /home/tester/private || ls /home/tester/.ssh || ls /etc/agentsandbox"
+    ok "has the same sandbox" con a 'grep -q "Seccomp:.2" /proc/self/status && grep -q "CapBnd:.0000000000000000" /proc/self/status && grep -q "NoNewPrivs:.1" /proc/self/status && ! sudo -n true'
+    ok "and the same settings" con a '[ "$AGENTSANDBOX" = demo ] && [[ $PATH = /home/agent/.local/bin:* ]] && [ "$HOME" = /home/agent ]'
+    ok "blocked websites stay blocked" con a "! curl -sS -m 5 https://example.com/"
+    ok "allowed ones work" con a "[ \$(curl -sS -m 12 -o /dev/null -w '%{http_code}' https://api.anthropic.com/) != 000 ]"
+    ok "a terminal works" bash -c 'runuser -u other -- script -qec "timeout 10 ssh -tt -p 2201 -i $D/a -o UserKnownHostsFile=$D/known agent@$(hostname -I | cut -d" " -f1) tty" /dev/null </dev/null | grep /dev/pts'
+    ok "a login shows the box's prompt" con a 'bash -lic "echo \$PS1" 2>/dev/null | grep "box demo"'
+    ok "files can be copied in" bash -c 'H=$(hostname -I | cut -d" " -f1); runuser -u other -- bash -c "echo copied >~/f; scp -q -P 2201 -i $D/a -o UserKnownHostsFile=$D/known ~/f agent@$H:$1/scp"; [ "$(stat -c %U $1/scp)" = tester ]' _ $P
+    con a 'sleep 60' & sleep 1
+    no "connections cannot touch each other" con a 'pkill -x sleep'
+    ok "a program that kills the SSH server hurts only itself" bash -c 'con a "pkill -9 sshd" ; con a true'
+    no "the box cannot listen in its place" bash -c 'ss -Hltn -N agentsandbox-demo | grep :2201'
+    ok "sshd never has the network connection itself" con a '[ -z "$SSH_CONNECTION" ] || [[ $SSH_CONNECTION = UNKNOWN* ]]'
+    no "the box cannot change who may connect" con a 'echo x >>/etc/agentsandbox-ssh/keys || echo x >/etc/agentsandbox-ssh/new || rm -f /etc/agentsandbox-ssh/keys'
+    ab run demo python3 -m http.server 8127 --bind 127.0.0.1 --directory $P >/dev/null 2>&1 &
+    (O=(-N -L 8200:127.0.0.1:8127); timeout 15 bash -c 'O=(-N -L 8200:127.0.0.1:8127); con a') >/dev/null 2>&1 &
+    ok "ports of the box can be reached through it" until_ok curl -sSf -m 2 http://127.0.0.1:8200/a
+    ok "a box cannot open ports on the laptop" bash -c 'O=(-o ExitOnForwardFailure=yes -R 8201:127.0.0.1:22); con a true 2>&1 | grep "remote port forwarding failed"'
+    ok "the keys of the laptop are not passed on" runuser -u other -- ssh-agent bash -c 'ssh-add -q ~/k/a; ssh-add -l && ssh -n -A -p 2201 -i ~/k/a -o UserKnownHostsFile=~/k/known agent@$1 "[ -z \"\$SSH_AUTH_SOCK\" ] && echo none" | grep none' _ "$(hostname -I | cut -d' ' -f1)"
+    no "the other box cannot connect" in_ two 'timeout 5 bash -c ": </dev/tcp/'"$(hostname -I | cut -d' ' -f1)"'/2201"'
+    ok "a second box gets its own port" bash -c 'ab ssh two add "$(cat $D/b.pub)" | grep "ssh -a -x -p 2202"'
+    no "the key of one box does not open the other" bash -c 'O=(-p 2202); runuser -u other -- ssh -n -p 2202 -i $D/a -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null agent@127.0.0.1 true'
+    no "its port cannot be opened twice" ab port two add 2201
+    con a 'sleep 61' & sleep 1
+    ok "list shows it" bash -c 'ab list | grep "ssh      port 2201, keys: 1, in use"'
+    con a 'sleep 600' & sleep 1
+    ok "stop ends connections" bash -c 'ab stop demo && ! pgrep -f "sleep 60[0]"'
+    ok "the next one starts it again" con a true
+    ok "an open port works during a connection" bash -c 'ab port demo add 8128 >/dev/null; (timeout 8 bash -c "con a \"python3 -m http.server 8128 --bind 127.0.0.1\"" >/dev/null 2>&1 &); until_ok curl -sSf -m 2 http://127.0.0.1:8128/'
+    con a "cd $P && sleep 601" & sleep 1
+    ok "revoke ends connections" bash -c 'ab revoke demo $1 | grep "SSH connections were ended" && ! pgrep -f "sleep 60[1]"' _ $P
+    no "and the folder is gone" con a "ls $P/a"
+    ok "but SSH works again" con a true
+    ok "a second key can be added" bash -c 'ab ssh demo add "$(cat $D/b.pub)" && con b true'
+    con a 'sleep 602' & sleep 1
+    ok "remove by name ends connections" bash -c 'ab ssh demo remove key a && ! pgrep -f "sleep 60[2]"'
+    no "that key no longer works" con a true
+    ok "the other one does" con b true
+    ok "an update keeps it working" bash -c '/src/install.sh && until_ok con b true'
+    no "removing an unknown key is an error" ab ssh demo remove nosuchkey
+    ok "the last key closes the port" bash -c 'ab ssh demo remove 1 | grep "port 2201 is closed" && ! ss -Hltn | grep :2201 && ! ls /etc/systemd/system/*demo*ssh* /etc/systemd/system/*ssh-demo* 2>/dev/null'
+    no "new-key needs a name" ab ssh demo new-key
+    no "new-key refuses strange names" ab ssh demo new-key 'a;b'
+    ok "new-key into a file" bash -c 'ab ssh demo new-key my-mac >$D/setup 2>$D/say && grep "sh FILE" $D/say && head -1 $D/setup | grep -x "("'
+    runuser -u other -- bash -c 'mkdir -p ~/.ssh; printf "Host x\n  User y\n" >~/.ssh/config'; chmod 644 $D/setup
+    ok "running it sets up the laptop" bash -c 'runuser -u other -- env HOME=/home/other bash $D/setup && runuser -u other -- env HOME=/home/other bash $D/setup'
+    ok "then ssh needs no options and asks nothing" runuser -u other -- env HOME=/home/other ssh -n -o BatchMode=yes box-demo whoami
+    ok "the settings that were there stay" bash -c '[ "$(grep -c Include /home/other/.ssh/config)" = 1 ] && grep -A1 "Host x" /home/other/.ssh/config | grep "User y"'
+    ok "the key is private there" bash -c '[ "$(stat -c %a /home/other/.ssh/box-demo.key)" = 600 ]'
+    no "and not kept here" grep -rlsF "$(sed -n '/BEGIN/{n;n;p}' $D/setup)" /run /tmp /etc/agentsandbox /var/lib/agentsandbox
+    no "the same name cannot be used twice" ab ssh demo new-key my-mac
+    ok "on a terminal it explains what to do" bash -c 'runuser -u tester -- script -qec "box ssh demo new-key my-tv" /dev/null </dev/null | tee $D/tty | grep "Copy everything between" && grep my-tv $D/tty'
+    ok "a key of another box with this name is not overwritten" bash -c 'H=/home/other/.ssh; echo "box-demo ssh-ed25519 OTHER" >$H/box-demo.known; a=$(md5sum $H/box-demo.key)
+        runuser -u other -- env HOME=/home/other sh $D/setup | grep "Nothing was changed" && [ "$a" = "$(md5sum $H/box-demo.key)" ]'
+    ok "what it shows can be given to sh, and pasted into zsh and bash" bash -c 'tr -d "\r" <$D/tty | sed -n "/^($/,/^)$/p" >$D/paste; chmod 644 $D/paste
+        for sh in sh bash zsh; do runuser -u other -- rm -rf /home/other/.ssh; runuser -u other -- env HOME=/home/other $sh $([ $sh = sh ] || echo -i) <$D/paste 2>&1 | grep "Connect with" && runuser -u other -- env HOME=/home/other ssh -n -o BatchMode=yes box-demo true || exit 1; done'
+    ab ssh demo remove my-mac >/dev/null; ok "the last key closes the port again" bash -c 'ab ssh demo remove my-tv && ! ss -Hltn | grep :2201'
+    python3 -m http.server 2201 >/dev/null 2>&1 & srv=$!; sleep .5
+    no "a port in use is refused" bash -c 'ab ssh demo add "$(cat $D/a.pub)"'
+    ok "with the right message" bash -c 'ab ssh demo add "$(cat $D/a.pub)" 2>&1 | grep "2201 is already in use"'
+    ok "and leaves nothing behind" bash -c 'ab ssh demo | grep "cannot be reached" && ! ls /etc/systemd/system/*ssh-demo* /etc/systemd/system/*demo-ssh* 2>/dev/null'
+    kill $srv
+    ab ssh demo add "$(cat $D/a.pub)" >/dev/null; rm /etc/systemd/system/*ssh-demo* /etc/systemd/system/*demo-ssh*; systemctl daemon-reload
+    ok "missing units do not keep a box from stopping" ab stop demo
+    ok "or the key from being removed" ab ssh demo remove 1
+    ab ssh demo add "$(cat $D/a.pub)" >/dev/null; ab ssh demo add "$(cat $D/b.pub)" >/dev/null
+    bad=0
+    for i in 1 2 3; do  # Somebody connects while the box starts and the key is removed.
+        ab stop demo >/dev/null; systemctl stop agentsandbox-prep@demo
+        con a 'sleep 603' >/dev/null 2>&1 & sleep 0.$((i * 15)); ab ssh demo remove "key a" >/dev/null; sleep .5
+        ! pgrep -f "sleep 60[3]" >/dev/null || bad=1; con a true >/dev/null 2>&1 && bad=1
+        ab ssh demo add "$(cat $D/a.pub)" >/dev/null
+    done
+    ok "a removed key does not slip in while the box starts" test $bad = 0
+    ok "a box with SSH can be removed" bash -c 'ab remove two --yes && ! ls /etc/systemd/system/*[@-]two[-.]* 2>/dev/null && ! ss -Hltn | grep :2202'
 }
 
 # Before a restart of the container, and after it.
-before_reboot() { me bash -c 'mkdir -p ~/.config/prog; echo one >~/.config/prog/conf'; ab link demo /home/tester/.config/prog; ab start demo >/dev/null; }
+before_reboot() { me bash -c 'mkdir -p ~/.config/prog; echo one >~/.config/prog/conf'; ab link demo /home/tester/.config/prog; ab start demo >/dev/null
+    runuser -u other -- ssh-keygen -q -t ed25519 -N '' -f /home/other/r; ab ssh demo add "$(cat /home/other/r.pub)" >/dev/null; }
 after_reboot() {
     echo "== after a reboot"
     ok "the box started by itself" until_ok curl -sSf -m 3 http://127.0.0.1:4101/
@@ -417,10 +514,11 @@ after_reboot() {
     no "read-only is still read-only" in_ demo "echo x >/home/tester/ro/x"
     ok "linked settings are back" in_ demo 'grep one ~/.config/prog/conf'
     ok "check passes" ab check demo
+    ok "SSH is back" until_ok runuser -u other -- ssh -n -p 2201 -i /home/other/r -o BatchMode=yes -o StrictHostKeyChecking=accept-new agent@127.0.0.1 true
     ok "no failed services" bash -c '[ -z "$(systemctl --failed --no-legend "agentsandbox*")" ]'
 }
 
-if [ $# = 0 ]; then set -- files net life cmds link; fi
+if [ $# = 0 ]; then set -- files net life cmds link ssh; fi
 [ "$1" = after_reboot ] || setup
-for s; do $s; done
+for s; do [ $s != ssh ] || s=ssh_; $s; done
 echo; echo "$pass passed, $fail failed"; exit $((fail > 0))

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Tests agentsandbox in a container with its own systemd. The container needs full
 # privileges, so run this only with code you trust.
-# Usage: tests/run.sh [files|net|life|cmds|link|reboot]   (default: all)
+# Usage: tests/run.sh [files|net|life|cmds|link|ssh|reboot]   (default: all)
 # Suites use separate containers, so several can run side by side.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -28,7 +28,7 @@ one() {
 }
 
 logs=$(mktemp -d); failed=0
-[ $# -gt 0 ] || set -- files net life cmds link reboot
+[ $# -gt 0 ] || set -- files net life cmds link ssh reboot
 declare -a pids
 for s; do (set +e; (set -e; one "$s") >"$logs/$s" 2>&1) & pids+=($!); done
 i=0

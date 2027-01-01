@@ -12,7 +12,7 @@ You need Fedora 45 (systemd 258 or newer) and `sudo`.
 ./install.sh
 ```
 
-To update, run `git pull` and `./install.sh` again. Programs in your boxes keep running, but their open connections are cut.
+To update, run `git pull` and `./install.sh` again. Programs in your boxes keep running, but their open connections are cut. SSH connections to boxes end.
 
 ## Quick start
 
@@ -86,6 +86,48 @@ sudo ls -la /var/lib/agentsandbox/website/home                    # the box’s 
 ```
 
 Write `/home/agent`, not `~`, which your terminal would replace with your own home. Files in the box’s `/tmp` are gone when the command that wrote them ends.
+
+## Connecting from your laptop
+
+Say your boxes are on a desktop computer, and you want to work from a laptop. With SSH, the laptop can go straight into one box. It gets no account on the desktop and needs no `sudo` password.
+
+1. **On the desktop**, make a key for the laptop. `my-laptop` is any name you like:
+
+   ```sh
+   box ssh myproject new-key my-laptop
+   ```
+
+2. Copy the block that the desktop shows. **On the laptop**, run it, which saves the key and the address of the desktop in `~/.ssh`:
+
+   ```sh
+   pbpaste | sh      # Mac
+   cat | sh          # Linux: paste, then press Enter and Ctrl-D
+   ```
+
+   Don’t paste the block directly into the terminal: it contains the key, which would stay in the terminal’s history.
+
+3. **On the laptop**, connect:
+
+   ```sh
+   ssh box-myproject
+   ```
+
+If you can’t copy text from the desktop to the laptop, write the block to a file, for example on a USB stick: `box ssh myproject new-key my-laptop > /run/media/me/STICK/setup`. On the laptop, run `sh setup` in the folder of that file, then delete it.
+
+You start in the box’s home. Your projects have the same path as on the desktop, for example `cd /home/me/Code/myproject`. `scp` and `sftp` work too. `ssh -L 3000:127.0.0.1:3000 box-myproject` brings port 3000 of the box to the laptop.
+
+**To stop it, on the desktop:** `box ssh myproject` lists the keys, `box ssh myproject remove my-laptop` removes one and ends all SSH connections to the box. `box stop` also ends them, but the laptop can connect again.
+
+- **Keep the block secret.** Whoever has it can enter the box. The desktop doesn’t keep a copy.
+- **The box doesn’t need to be running**, and it works after a reboot of the desktop.
+- **When the connection ends, so do the programs you started in it.** For longer ones, use `box start` on the desktop.
+- **The address of the desktop can change.** Then correct `HostName` in `~/.ssh/box-myproject.conf` on the laptop. Or use a name from the start: `new-key my-laptop --address fedora.local`.
+- **Each box has its own port**, from 2201. The whole network can reach it, but only the keys get in, never a password. Don’t open it to the internet in your router, neither for IPv4 nor IPv6; use a VPN. If the desktop has a strict firewall, open the port there; Fedora Workstation allows it already.
+- **The box can see what you type in it**, as in any terminal, and can change what you see. The laptop’s saved settings keep its other keys away from the box.
+
+If the laptop has a key already, you can use that one instead: `box ssh myproject add 'ssh-ed25519 AAAAC3Nz… my-laptop'`, with the line from `~/.ssh/id_ed25519.pub` on the laptop.
+
+The desktop needs the package `openssh-server`, which Fedora Workstation already has. Its own SSH service can stay off.
 
 ## Sharing settings between boxes
 
@@ -248,6 +290,9 @@ box deny $BOX storage.googleapis.com
 | `box log BOX [-f]` | Show blocked and used websites, when, and how much was sent. `OK` appears when a connection ends. |
 | `box log BOX --clear` | Start with an empty log. Older lines stay in the system log. |
 | `box port BOX add` / `remove PORT` | Open or close a port of the box on this computer. |
+| `box ssh BOX new-key NAME` | Let your laptop [connect straight into the box](#connecting-from-your-laptop): make a key and show how to save it there. |
+| `box ssh BOX add KEY` | The same with a public key the laptop already has. |
+| `box ssh BOX` / `remove NAME` | Show which keys may connect / stop one. |
 | **Running** | |
 | `box run BOX COMMAND…` | Run a command in the current folder. With `--background`, don’t wait for it. |
 | `box shell BOX` | Open a terminal. |
@@ -270,6 +315,7 @@ Names with `@` are ready-made lists of websites, nothing more: `@claude` `@codex
 │ ~/.ssh, other files   │              │ (do not exist)                      │
 │                       │              │ /home/agent: its own home           │
 │ your browser          │─ port ──────▶│ any program                         │
+│ entrance for SSH      │─ ssh ───────▶│ its own SSH server                  │
 └───────────────────────┘              └──────────────────┬──────────────────┘
                                                           │ only way out
               allowed websites ◀── HTTPS ─ website filter ┘
@@ -281,13 +327,15 @@ Names with `@` are ready-made lists of websites, nothing more: `@claude` `@codex
 
 **The network is a single door.** A box has no network connection at all. A small filter outside it reads the name of each requested site and connects only if it is allowed. It never connects to this computer or your home network, and never looks up blocked names. If it fails, nothing gets through. No firewall such as OpenSnitch is needed.
 
+**SSH ends inside the box.** A small relay outside the box takes each connection and passes it to an SSH server inside, which runs as the box’s user. So even a hole in that server would only lead into the box. Each connection has a server of its own, which programs elsewhere in the box can’t reach or replace, and the box never holds the network connection itself. This is separate from the computer’s own SSH server.
+
 **Everything else is closed.** No admin rights, no new privileges, no namespaces, filtered system calls, no access to the desktop, D-Bus or Docker. Each box has a made-up machine ID and host name. Serial numbers, disks, security chip, network hardware and programs outside the box are hidden.
 
 **systemd does the work.** One file, `systemd/agentsandbox@.service`, defines the sandbox for all commands. `box` itself only runs when you call it; it needs `sudo` to mount folders and start boxes. SELinux can stay on, see [below](#how-is-this-different-from-selinux).
 
 | Where | What |
 |---|---|
-| `/etc/agentsandbox/BOX.json` | Folders, links, websites, ports and the command of `box start` |
+| `/etc/agentsandbox/BOX.json` | Folders, links, websites, ports, SSH keys and the command of `box start` |
 | `/var/lib/agentsandbox/BOX/home` | The box’s home, with its logins and settings |
 | `/usr/local/libexec/agentsandbox/gate` | The website filter |
 
@@ -315,7 +363,7 @@ Names with `@` are ready-made lists of websites, nothing more: `@claude` `@codex
 
 ```sh
 tests/run.sh                               # all, about 2 minutes, needs Docker and internet
-tests/run.sh files|net|life|cmds|link|reboot    # one suite
+tests/run.sh files|net|life|cmds|link|ssh|reboot  # one suite
 ```
 
 They run on Fedora 45 in a privileged container, where SELinux is off. Before a release, also run `tests/suite.sh` in a virtual machine with SELinux on: some bugs only show there. Not covered: a graphical desktop, and agents that are logged in. Run `box check` on the real computer.

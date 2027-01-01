@@ -3,9 +3,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """box: runs commands in locked rooms, one per project. See README.md."""
 import argparse
+import base64
+import binascii
 import contextlib
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import pwd
@@ -17,6 +20,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 ETC = "/etc/agentsandbox"
@@ -103,13 +107,13 @@ def load(name):
     box_name(name)
     try:
         with open(f"{ETC}/{name}.json") as f:
-            return {"links": [], **json.load(f)}
+            return {"links": [], "ssh": None, **json.load(f)}
     except FileNotFoundError:
         raise Fail(f"There is no box “{name}”. Create it with: box create {name}") from None
 
 
 def write(path, text, mode=0o644):
-    tmp = f"{path}.tmp"
+    tmp = f"{path}.{os.getpid()}.tmp"  # Two commands can write the same file.
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode)
     try:
         with os.fdopen(fd, "w") as f:
@@ -169,15 +173,22 @@ def build_root(c):
     write(f"{root}/etc/hostname", name + "\n")
     write(f"{root}/etc/machine-id", c["machine_id"] + "\n")
     write(f"{root}/etc/bashrc", f"[ -f ~/.bashrc ] && . ~/.bashrc\nPS1='[box {name}] \\w \\$ '\n")
-    write(f"{base(name)}/env", "".join(f"{k}={v}\n" for k, v in {
+    write(f"{root}/etc/profile", '[ -z "$BASH_VERSION" ] || . /etc/bashrc\n')
+    write(f"{base(name)}/env", "".join(f"{k}={v}\n" for k, v in environment(name).items()))
+    write_start(c)
+    if c["ssh"]:
+        write_ssh(c)
+
+
+def environment(name):
+    return {
         "HOME": "/home/agent", "USER": "agent", "LOGNAME": "agent", "SHELL": "/bin/bash", "LANG": "C.UTF-8",
         "PATH": "/home/agent/.local/bin:/home/agent/.cargo/bin:/usr/local/bin:/usr/bin",
         "AGENTSANDBOX": name,
         # Turns off usage reports and self-updates. Other programs ignore these.
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": 1, "DISABLE_AUTOUPDATER": 1,
         "T3CODE_TELEMETRY_ENABLED": "false", "OPENCODE_DISABLE_AUTOUPDATE": 1,
-        "NPM_CONFIG_UPDATE_NOTIFIER": "false"}.items()))
-    write_start(c)
+        "NPM_CONFIG_UPDATE_NOTIFIER": "false"}
 
 
 def write_start(c):
@@ -479,24 +490,33 @@ def refresh_links(c):
 # --- units ----------------------------------------------------------------
 
 def forward_units(c, port):
-    """127.0.0.1:port on the computer leads to 127.0.0.1:port in the box."""
+    """127.0.0.1:port on the computer leads to 127.0.0.1:port in the box. The
+    port "ssh" leads to the box's SSH server, also from other computers."""
     n = c["name"]
     unit = f"agentsandbox-fwd-{n}-{port}"
+    if port == "ssh":
+        listen = port = c["ssh"]["port"]
+        to, needs, target = ssh_socket(n), f"agentsandbox-ssh-{n}.socket", "sockets.target"
+        network = "PrivateNetwork=yes"
+    else:
+        listen = to = f"127.0.0.1:{port}"
+        needs, target = f"agentsandbox-prep@{n}.service", f"agentsandbox@{n}.service"
+        network = f"NetworkNamespacePath=/run/netns/agentsandbox-{n}"
     write(f"{UNITS}/{unit}.socket", f"""[Unit]
 Description=agentsandbox {n}: port {port}
 StartLimitIntervalSec=0
 [Socket]
-ListenStream=127.0.0.1:{port}
+ListenStream={listen}
 [Install]
-WantedBy=agentsandbox@{n}.service
+WantedBy={target}
 """)
     write(f"{UNITS}/{unit}.service", f"""[Unit]
 Description=agentsandbox {n}: port {port}
-Requires=agentsandbox-prep@{n}.service
-After=agentsandbox-prep@{n}.service
+Requires={needs}
+After={needs}
 [Service]
-ExecStart={LIBEXEC}/forward 127.0.0.1:{port}
-NetworkNamespacePath=/run/netns/agentsandbox-{n}
+ExecStart={LIBEXEC}/forward {to}
+{network}
 DynamicUser=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -511,14 +531,16 @@ SystemCallFilter=@system-service
 
 def add_forward(c, port):
     unit = forward_units(c, port)
+    if c["ssh"]:
+        ssh_unit(c)
     ctl("daemon-reload")
     ctl("enable", f"{unit}.socket")
-    if active(f"agentsandbox@{c['name']}.service") or commands(c["name"]):
+    if port == "ssh" or active(f"agentsandbox@{c['name']}.service") or commands(c["name"]) or connections(c["name"]):
         try:
             ctl("start", f"{unit}.socket")
         except Fail:
             drop_forward(c, port)
-            raise Fail(f"Port {port} is already in use on this computer.") from None
+            raise Fail(f"Port {c['ssh']['port'] if port == 'ssh' else port} is already in use on this computer.") from None
 
 
 def open_ports(c):
@@ -533,7 +555,141 @@ def drop_forward(c, port):
     for ext in ("socket", "service"):
         with contextlib.suppress(FileNotFoundError):
             os.unlink(f"{UNITS}/{unit}.{ext}")
+    if c["ssh"]:
+        ssh_unit(c)
     ctl("daemon-reload")
+
+
+# --- ssh --------------------------------------------------------------------
+# other computer -> systemd -> forward -> one sshd for each connection, in the box
+# All sshd run as the box's user, so whoever connects never has an account on
+# this computer, not even if sshd has a hole. But programs in the box are the
+# same user. So that they cannot take the place of sshd and let others in:
+# - systemd does the listening, outside the box;
+# - each sshd has processes of its own, which others in the box cannot reach.
+# And sshd gets a Unix socket. A program could take the network connection from
+# it, and turn that into one to any address, past the website filter.
+
+def ssh_socket(name):
+    return f"/run/agentsandbox-ssh-{name}"
+
+
+def ssh_unit(c):
+    n = c["name"]
+    sandbox = "\n".join(x for x in sandbox_props(n) if x != "-p")
+    wants = " ".join(f"agentsandbox-fwd-{n}-{p}.socket" for p in c["ports"])
+    write(f"{UNITS}/agentsandbox-ssh-{n}.socket", f"""[Unit]
+Description=agentsandbox {n}: SSH
+StartLimitIntervalSec=0
+[Socket]
+ListenStream={ssh_socket(n)}
+Accept=yes
+MaxConnections=200
+# Too many connections must not close the door for good.
+TriggerLimitIntervalSec=0
+""")
+    write(f"{UNITS}/agentsandbox-ssh-{n}@.service", f"""[Unit]
+Description=agentsandbox {n}: SSH connection
+Requires=agentsandbox-prep@{n}.service agentsandbox-gate@{n}.socket
+After=agentsandbox-prep@{n}.service agentsandbox-gate@{n}.socket
+Wants={wants}
+CollectMode=inactive-or-failed
+[Service]
+ExecStart={LIBEXEC}/init {BOX_HOME} /usr/sbin/sshd -i -e -f /etc/agentsandbox-ssh/config
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+OOMPolicy=continue
+{sandbox}
+""")
+
+
+def write_ssh(c):
+    folder = f"{base(c['name'])}/root/etc/agentsandbox-ssh"
+    os.makedirs(folder, 0o755, exist_ok=True)
+    key = f"{folder}/host_key"
+    if not os.path.exists(key):
+        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", c["name"], "-f", key)
+    os.chown(key, 0, pwd.getpwnam(f"agentsandbox-{c['name']}").pw_gid)
+    os.chmod(key, 0o640)
+    write(f"{folder}/keys", "".join(k + "\n" for k in c["ssh"]["keys"]))
+    variables = " ".join(f'"{k}={v}"' for k, v in environment(c["name"]).items())
+    write(f"{folder}/config", f"""HostKey /etc/agentsandbox-ssh/host_key
+AuthorizedKeysFile /etc/agentsandbox-ssh/keys
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+# A box should not get at the keys or ports of the computer that connects. It
+# could change its sshd, so that computer must not offer them: ssh -a -x.
+AllowAgentForwarding no
+X11Forwarding no
+AllowTcpForwarding local
+AllowStreamLocalForwarding local
+ClientAliveInterval 60
+ClientAliveCountMax 10
+PidFile none
+PrintLastLog no
+Subsystem sftp internal-sftp
+SetEnv {variables}
+""")
+
+
+def connections(name, states="active,activating,deactivating"):
+    out = ctl("list-units", "--plain", "--no-legend", f"--state={states}", f"agentsandbox-ssh-{name}@*.service").stdout
+    return [line.split()[0] for line in out.splitlines()]
+
+
+def close_ssh(c):
+    """Ends the connections. Also keeps out new ones, until open_ssh."""
+    n = c["name"]
+    if not c["ssh"]:
+        return
+    doors = [f"agentsandbox-fwd-{n}-ssh.socket", f"agentsandbox-fwd-{n}-ssh.service", f"agentsandbox-ssh-{n}.socket"]
+    for unit in doors:  # Some can be missing, if an earlier command was interrupted.
+        ctl("stop", unit, check=False)
+    # Also those that still wait for the box to start.
+    for unit in connections(n, "active,activating,deactivating,inactive"):
+        end(n, unit)
+    left = [u for u in doors if active(u)] + connections(n)
+    if left:
+        raise Fail(f"Could not be stopped: {', '.join(left)}")
+
+
+def open_ssh(c):
+    if c["ssh"] and ctl("start", f"agentsandbox-ssh-{c['name']}.socket", f"agentsandbox-fwd-{c['name']}-ssh.socket",
+                        check=False).returncode:
+        print(f"box: port {c['ssh']['port']} is already in use on this computer, so SSH does not lead into the box.",
+              file=sys.stderr)
+
+
+def drop_ssh(c):
+    close_ssh(c)
+    c["ssh"] = None
+    drop_forward(c, "ssh")
+    n = c["name"]
+    for path in (f"{UNITS}/agentsandbox-ssh-{n}.socket", f"{UNITS}/agentsandbox-ssh-{n}@.service", ssh_socket(n)):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+    # A failed unit would stay known without its file, and disturb updates.
+    ctl("reset-failed", f"agentsandbox-fwd-{n}-ssh.*", f"agentsandbox-ssh-{n}.socket", check=False)
+    ctl("daemon-reload")
+
+
+def public_key(text):
+    """Checks a line from a file such as id_ed25519.pub and returns it."""
+    if "PRIVATE KEY" in text:
+        raise Fail("That is the private key, which must stay secret. Use the one in the .pub file.")
+    kind, _, rest = text.strip().partition(" ")
+    data, _, comment = rest.strip().partition(" ")
+    try:
+        blob = base64.b64decode(data, validate=True)
+        ok = re.fullmatch(r"(sk-)?(ssh|ecdsa)-[a-z0-9@.-]+", kind) and blob[4:4 + blob[3]].decode() == kind
+    except (binascii.Error, ValueError, IndexError):
+        ok = False
+    if not ok or "\n" in text.strip():
+        raise Fail("This is not a public key. It looks like: ssh-ed25519 AAAAC3Nz… name\n"
+                   "It is in a file such as ~/.ssh/id_ed25519.pub on the laptop you want to connect from.")
+    return f"{kind} {data} {printable(comment).strip()}".strip()
 
 
 def commands(name):
@@ -553,12 +709,13 @@ def end(name, unit):
             _, err = p.communicate(timeout=0.4)
             return p.returncode, err
         except subprocess.TimeoutExpired:
-            for u in [f"agentsandbox@{name}.service", *commands(name)] if unit.endswith(".slice") else [unit]:
+            for u in [f"agentsandbox@{name}.service", *commands(name), *connections(name)] if unit.endswith(".slice") else [unit]:
                 ctl("kill", "--kill-whom=main", "--signal=TERM", u, check=False)
 
 
 def stop_box(name):
-    """Stops everything in the box."""
+    """Stops everything in the box, and keeps out new SSH connections."""
+    close_ssh(load(name))
     end(name, f"agentsandbox@{name}.service")
     code, err = end(name, f"agentsandbox-{name}.slice")
     if code:
@@ -739,7 +896,7 @@ def cmd_create(a):
     u = pwd.getpwnam(user)
     c = {"name": a.name, "owner_uid": owner, "owner_gid": pwd.getpwuid(owner).pw_gid, "ports": [],
          "machine_id": secrets.token_hex(16), "net": "locked", "domains": [], "grants": [], "links": [],
-         "start": None, "log_from": time.time_ns() // 1000}  # Not the log of an earlier box of this name.
+         "ssh": None, "start": None, "log_from": time.time_ns() // 1000}  # Not the log of an earlier box of this name.
     os.makedirs(VAR, 0o755, exist_ok=True)
     # Closed to everybody: granted folders are mounted below here.
     os.makedirs(base(a.name), 0o700, exist_ok=True)
@@ -777,6 +934,8 @@ def cmd_remove(a):
     ctl("disable", f"agentsandbox@{a.name}.service", check=False)
     stop_box(a.name)
     settle(a.name)
+    if c["ssh"]:
+        drop_ssh(c)
     for p in c["ports"]:
         drop_forward(c, p)
     ctl("stop", f"agentsandbox-gate@{a.name}.socket", f"agentsandbox-gate@{a.name}.service",
@@ -830,12 +989,22 @@ def cmd_grant(a):
     os.close(open_dir(path))
     if old:
         revoke(c, old)
-    if active(f"agentsandbox-prep@{a.name}.service"):
-        mount_grant(c, g)
-    c["grants"].append(g)
-    save(c)
-    if old:
-        restart_if(old.get("was_running"), a.name)
+    try:
+        c["grants"].append(g)
+        save(c)
+        # Saved first: if the box starts right now, it has the folder already.
+        settle(a.name)
+        if active(f"agentsandbox-prep@{a.name}.service"):
+            mount_grant(c, g)
+    except BaseException:
+        c["grants"].remove(g)
+        save(c)
+        settle(a.name)
+        unmount_grant(c, g)
+        raise
+    finally:
+        if old:
+            restart_if(old["was_running"], a.name)
     print(f"Box “{a.name}” can now {'read' if a.ro else 'read and change'} {path}" + (interrupted(c, old) if old else ""))
 
 
@@ -843,7 +1012,7 @@ def revoke(c, g):
     # Unmounting alone is not enough: a running process keeps files and folders
     # it has already opened. So everything in the box stops first.
     g["was_running"] = active(f"agentsandbox@{c['name']}.service")
-    g["ended"] = len(commands(c["name"]))
+    g["ended"], g["ssh"] = len(commands(c["name"])), connections(c["name"])
     stop_box(c["name"])
     for kind in ("grants", "links"):
         c[kind] = [x for x in c[kind] if x["path"] != g["path"]]
@@ -863,10 +1032,12 @@ def revoke(c, g):
 
 def interrupted(c, g):
     return (f". “{start_text(c)}” was restarted" if g["was_running"] else "") + \
-           (f". Other commands were ended: {g['ended']}" if g["ended"] else "")
+           (f". Other commands were ended: {g['ended']}" if g["ended"] else "") + \
+           (". SSH connections were ended" if g["ssh"] else "")
 
 
 def restart_if(was_running, name):
+    open_ssh(load(name))
     if was_running:
         ctl("start", f"agentsandbox@{name}.service")
 
@@ -947,7 +1118,7 @@ def cmd_unlink(a):
     revoke(c, g)
     try:
         take_link(c, g)
-    except Fail as e:
+    except (Fail, OSError) as e:
         print(f"box: the folder is gone, but a dead link may be left: {e}", file=sys.stderr)
     restart_if(g["was_running"], a.name)
     print(f"Box “{a.name}” can no longer see ~/{g['at']}{interrupted(c, g)}")
@@ -985,13 +1156,196 @@ def cmd_net(a):
           f"{a.name} locked" if a.mode == "open" else "Only allowed domains are reachable.")
 
 
+def ports_of(c):
+    return c["ports"] + ([c["ssh"]["port"]] if c["ssh"] else [])
+
+
+def cmd_ssh(a):
+    c = load_usable(a.name)
+    text = " ".join(a.key)
+    if a.action == "new-key":
+        ssh_new_key(c, text, a)
+    elif a.action == "add":
+        ssh_add(c, public_key(text), a.port)
+        print(f"This key can now connect to box “{a.name}”, and to nothing else on {socket.gethostname()}.")
+        ssh_help(c)
+    elif a.action == "remove":
+        if not c["ssh"]:
+            raise Fail(f"Box “{a.name}” cannot be reached with SSH.")
+        keys = c["ssh"]["keys"]
+        # By its number in the list, its name, or the whole key.
+        gone = [k for i, k in enumerate(keys, 1) if text in (str(i), k, k.partition(" ")[2].partition(" ")[2])]
+        if not text or not gone:
+            raise Fail(f"Which key? Give its number or name. They are: {key_list(c)}")
+        c["ssh"]["keys"] = [k for k in keys if k not in gone]
+        was_in_use = connections(c["name"])
+        close_ssh(c)  # Somebody could still be connected with this key.
+        if c["ssh"]["keys"]:
+            write_ssh(c)  # First: if this fails, the key must not seem to be gone.
+            save(c)
+            # If the box is just starting, it could still have let in the old key.
+            settle(a.name)
+            write_ssh(c)
+            close_ssh(c)
+            open_ssh(c)
+        else:
+            port = c["ssh"]["port"]
+            save({**c, "ssh": None})
+            drop_ssh(c)
+        print("Removed." + (" SSH connections were ended." if was_in_use else "") +
+              ("" if c["ssh"] else f" That was the last key, so port {port} is closed."))
+    elif not c["ssh"]:
+        print(f"Box “{a.name}” cannot be reached with SSH. To connect to it from your laptop:\n"
+              f"  box ssh {a.name} new-key my-laptop   makes a key, and shows how to save it on the laptop\n"
+              f"  box ssh {a.name} add KEY             uses a public key that the laptop already has")
+    else:
+        print(f"These keys may connect: {key_list(c)}")
+        ssh_help(c)
+
+
+def key_list(c):
+    return "".join(f"\n  {i}  {k.partition(' ')[2].partition(' ')[2] or '(no name)'}  {fingerprint(k)}"
+                   for i, k in enumerate(c["ssh"]["keys"], 1))
+
+
+def fingerprint(key):
+    digest = hashlib.sha256(base64.b64decode(key.split()[1])).digest()
+    return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+
+
+# Runs on the laptop. In brackets, so that it runs only if it is complete.
+SSH_SETUP = """(
+set -e
+umask 077
+mkdir -p ~/.ssh
+cd ~/.ssh
+if [ -e {host}.known ] && ! grep -qF '{server}' {host}.known; then
+    echo 'Nothing was changed: ~/.ssh already has a key for another box “{box}”, maybe an older one.'
+    echo 'To replace it, delete ~/.ssh/{host}.* first.'
+    exit 1
+fi
+cat > {host}.key <<'END'
+{private}
+END
+cat > {host}.known <<'END'
+{host} {server}
+END
+cat > {host}.conf <<'END'
+Host {host}
+    HostName {address}
+    Port {port}
+    User agent
+    IdentityFile ~/.ssh/{host}.key
+    IdentitiesOnly yes
+    HostKeyAlias {host}
+    UserKnownHostsFile ~/.ssh/{host}.known
+    ForwardAgent no
+    ForwardX11 no
+END
+touch config
+grep -qxF 'Include box-*.conf' config || {{ {{ echo 'Include box-*.conf'; echo; cat config; }} > config.new && cat config.new > config && rm config.new; }}
+echo 'Saved. Connect with: ssh {host}'
+)"""
+
+
+def ssh_new_key(c, name, a):
+    """Makes a key for a laptop. It is printed, but not kept on this computer."""
+    if not name:
+        raise Fail(f"Which laptop do you want to connect from? For example: box ssh {c['name']} new-key my-mac")
+    if not re.fullmatch(r"[\w.-]{1,40}", name) or name.isdigit():
+        raise Fail("Use a short name without spaces for the laptop, for example: my-mac")
+    if name in names_of_keys(c):
+        raise Fail(f"There is already a key “{name}”. Use another name, or first: box ssh {c['name']} remove {name}")
+    if a.address and not re.fullmatch(r"[A-Za-z0-9.:_-]+", a.address):
+        raise Fail("The address is a name or number, such as fedora.local or 192.168.1.20")
+    with tempfile.TemporaryDirectory(dir="/run") as d:  # In memory, closed to others.
+        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", f"{d}/key")
+        with open(f"{d}/key") as f, open(f"{d}/key.pub") as g:
+            private, public = f.read().strip(), g.read()
+    ssh_add(c, public_key(public), a.port)
+    host = f"box-{c['name']}"
+    setup = SSH_SETUP.format(host=host, box=c['name'], private=private, server=" ".join(server_key(c).split()[:2]),
+                             address=a.address or my_address(), port=c["ssh"]["port"])
+
+    here = socket.gethostname()
+
+    def say(text):  # So that `> file` gets only what the laptop needs.
+        print(text, file=sys.stderr, flush=True)
+    if sys.stdout.isatty():
+        say(f"Made a key for {name}. It opens only box “{c['name']}”, nothing else on {here}.\n\n"
+            f"1. Copy everything between the lines.\n{'─' * 72}")
+        print(setup, flush=True)
+        say(f"{'─' * 72}\n2. On {name}, open a terminal and type:\n"
+            "     Mac:    pbpaste | sh\n"
+            "     Linux:  cat | sh     then paste, and press Enter and Ctrl-D\n"
+            f"3. From then on, connect from {name} with:\n     ssh {host}\n\n"
+            f"Keep this secret: whoever has it can enter the box. {here} does not store it, so it is shown only now.\n"
+            f"To make the key useless, on {here}: box ssh {c['name']} remove {name}")
+    else:
+        print(setup, flush=True)
+        say(f"Made a key for {name}. It opens only box “{c['name']}”, nothing else on {here}.\n"
+            f"Take the file to {name} and run it there: sh FILE\n"
+            f"Then delete the file on both, because it contains the key. Connect from {name} with: ssh {host}")
+
+
+def names_of_keys(c):
+    return [k.partition(" ")[2].partition(" ")[2] for k in c["ssh"]["keys"]] if c["ssh"] else []
+
+
+def ssh_add(c, key, port):
+    if not os.path.exists("/usr/sbin/sshd"):
+        raise Fail("The SSH server is not installed: sudo dnf install openssh-server\nIt does not need to be switched on.")
+    if port is not None and not 1024 <= port <= 65535:
+        raise Fail("Ports go from 1024 to 65535.")
+    if c["ssh"]:
+        if port not in (None, c["ssh"]["port"]):
+            raise Fail(f"SSH already uses port {c['ssh']['port']}. To change it, remove all keys first.")
+        if key.split()[1] not in [k.split()[1] for k in c["ssh"]["keys"]]:
+            c["ssh"]["keys"].append(key)
+        save(c)
+        settle(c["name"])
+        write_ssh(c)
+        open_ssh(c)
+    else:
+        taken = {p: o["name"] for o in boxes() for p in ports_of(o)}
+        if port in taken:
+            raise Fail(f"Port {port} already belongs to box “{taken[port]}”.")
+        c["ssh"] = {"port": port or next(p for p in range(2201, 65536) if p not in taken), "keys": [key]}
+        try:
+            write_ssh(c)
+            add_forward(c, "ssh")
+            save(c)
+        except BaseException:
+            drop_ssh(c)
+            raise
+
+
+def my_address():
+    """The address of this computer in its network."""
+    with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect(("192.0.2.1", 9))  # This sends nothing.
+        return s.getsockname()[0]
+    return socket.gethostname()
+
+
+def server_key(c):
+    with open(f"{base(c['name'])}/root/etc/agentsandbox-ssh/host_key.pub") as f:
+        return f.read()
+
+
+def ssh_help(c):
+    print(f"On the laptop, connect with: ssh -a -x -p {c['ssh']['port']} agent@{my_address()}\n"
+          f"or, if its key came from `box ssh {c['name']} new-key`: ssh box-{c['name']}\n"
+          f"{socket.gethostname()} should show this fingerprint the first time: {fingerprint(server_key(c))}")
+
+
 def cmd_port(a):
     c = load(a.name)
     if not 1024 <= a.port <= 65535:
         raise Fail("Ports go from 1024 to 65535.")
     if a.action == "add":
         for o in boxes():
-            if a.port in o["ports"]:
+            if a.port in ports_of(o):
                 raise Fail(f"Port {a.port} already belongs to box “{o['name']}”.")
         c["ports"].append(a.port)
         add_forward(c, a.port)
@@ -1013,7 +1367,7 @@ def cmd_list(_):
     for c in all_boxes:
         n = c["name"]
         main, others = active(f"agentsandbox@{n}.service"), len(commands(n))
-        on = main or others
+        on = main or others or connections(c["name"])
         mem = ctl("show", "-P", "MemoryCurrent", f"agentsandbox-{n}.slice").stdout.strip()
         mem = f", {int(mem) // 2**20} MB" if on and mem.isdigit() else ""
         print(f"{n}: {'running' if on else 'stopped'}{mem}")
@@ -1031,6 +1385,8 @@ def cmd_list(_):
             print(f"  domain   {d}")
         for p in c["ports"]:
             print(f"  port     http://{n}.localhost:{p}")
+        if c["ssh"]:
+            print(f"  ssh      port {c['ssh']['port']}, keys: {len(c['ssh']['keys'])}{', in use' if connections(n) else ''}")
 
 
 def cmd_start(a):
@@ -1074,7 +1430,10 @@ def cmd_stop(a):
         print(f"Job {a.job} is stopped.")
         return
     ctl("disable", f"agentsandbox@{a.name}.service")
-    stop_box(a.name)
+    try:
+        stop_box(a.name)
+    finally:
+        open_ssh(load(a.name))
     print(f"Everything in box “{a.name}” is stopped.")
 
 
@@ -1199,11 +1558,20 @@ def cmd_check(a):
 def cmd_up(a):
     """Called by agentsandbox-prep@.service: network namespace and folders."""
     c = load_usable(a.name)
+    set_up(c)
+    # An SSH connection can start this at any moment, also while another
+    # command changes the box. What was written last must be the new state.
+    while (now := load_usable(a.name)) != c:
+        c = now
+        set_up(c)
+
+
+def set_up(c):
     build_root(c)
-    root = f"{base(a.name)}/root"
+    root = f"{base(c['name'])}/root"
     if "shared" not in run("findmnt", "-n", "-o", "PROPAGATION", "-T", root).stdout:
         raise Fail("The file system is not mounted as shared, so live grants would not work.")
-    ns = f"agentsandbox-{a.name}"
+    ns = f"agentsandbox-{c['name']}"
     if not os.path.exists(f"/run/netns/{ns}"):
         run("ip", "netns", "add", ns)
     run("ip", "-n", ns, "link", "set", "lo", "up")
@@ -1231,7 +1599,7 @@ def update_links(c):
         for g in old:
             try:
                 mount_grant(c, g)
-            except Fail as e:
+            except (Fail, OSError) as e:
                 print(f"box: skipped a folder of “{n}”: {e}", file=sys.stderr)
         print(f"Restarted box “{n}”, because its linked folders now hide private files.")
     for g in c["links"]:
@@ -1256,6 +1624,10 @@ def cmd_update(_):
             print(f"box: “{c['name']}” could not be updated: {e}", file=sys.stderr)
         for p in c["ports"]:
             forward_units(c, p)
+        if c["ssh"]:
+            forward_units(c, "ssh")
+            ssh_unit(c)
+            write_ssh(c)
 
 
 def cmd_down(a):
@@ -1294,6 +1666,11 @@ def main():
         (["mode"], {"choices": ["open", "locked"]}))
     add("port", cmd_port, "open a port of the box on this computer, for example for a dev server", box,
         (["action"], {"choices": ["add", "remove"]}), (["port"], {"type": int}))
+    add("ssh", cmd_ssh, "let your laptop connect straight into a box", box,
+        (["action"], {"choices": ["new-key", "add", "remove"], "nargs": "?"}),
+        (["key"], {"nargs": "*", "metavar": "NAME or KEY"}),
+        (["--address"], {"help": "how the laptop finds this computer, such as fedora.local"}),
+        (["--port"], {"type": int, "help": "instead of the first free one from 2201"}))
     add("list", cmd_list, "show all boxes", locked=False)
     add("run", cmd_run, "run any command in a box, in the current folder if the box may see it",
         (["-b", "--background"], {"action": "store_true", "help": "do not wait for it"}), box, words, locked=False)
