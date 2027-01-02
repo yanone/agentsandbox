@@ -69,4 +69,4 @@ for agent; do
     "$agent"
 done
 if command -v restorecon >/dev/null; then restorecon /usr/local/bin/{codex,agy} 2>/dev/null || true; fi
-echo "Done. Restart your boxes to use new versions."
+echo "Done. Agents you start from now on use the new versions. For those of a running T3 Code: box restart BOX"

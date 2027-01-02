@@ -73,7 +73,7 @@ box port website add 3000                # open port 3000 of the box on this com
 box start website npm run dev            # keep this running, also after a reboot
 ```
 
-The dev server is now at `http://website.localhost:3000`. `box output website` shows what it prints, `box stop website` ends it, and `box start website` starts it again. For something that only needs to run once in the background, use `box run website --background COMMAND`.
+The dev server is now at `http://website.localhost:3000`. `box output website` shows what it prints, `box stop website` ends it, `box start website` starts it again, and `box restart website` does both, for example after an update. For something that only needs to run once in the background, use `box run website --background COMMAND`.
 
 ## Getting files out of a box
 
@@ -298,6 +298,7 @@ box deny $BOX storage.googleapis.com
 | `box shell BOX` | Open a terminal. |
 | `box start BOX [COMMAND…]` | Keep a command running, also after a reboot. |
 | `box stop BOX [JOB]` | End everything in the box, or one background job. |
+| `box restart BOX` | End everything in the box, SSH connections too, then run the command of `box start` again. |
 | `box jobs BOX`, `box output BOX [JOB]` | Show what is running, and what it printed. |
 | `box check BOX` | Try to break out, and report what was possible. |
 

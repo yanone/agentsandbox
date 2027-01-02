@@ -188,9 +188,21 @@ life() {
     ok "no zombies" test $? = 0
     kill -9 "$(systemctl show -P MainPID agentsandbox@demo)"
     ok "comes back after a crash" bash -c 'sleep 3; until_ok curl -sSf -m 3 http://127.0.0.1:4101/'
+    ab run demo sleep 778 >/dev/null 2>&1 & sleep 1
+    ok "restart runs the command again" bash -c '
+        p() { systemctl show -P MainPID agentsandbox@demo; }
+        a=$(p); ab restart demo && b=$(p); echo "$a, then $b"; [ "$a" != 0 ] && [ "$b" != 0 ] && [ "$a" != "$b" ]'
+    no "restart ends other commands" pgrep -f 'sleep 77[8]'
+    ok "T3 Code answers after a restart" until_ok curl -sSf -m 3 http://127.0.0.1:4101/
+    ok "restart keeps it on after a reboot" systemctl is-enabled agentsandbox@demo
+    ab run two sleep 779 >/dev/null 2>&1 & sleep 1
+    no "restart needs a command of start" ab restart two
+    ok "and then ends nothing" pgrep -f 'sleep 77[9]'
+    ab stop two >/dev/null
     ab run demo sleep 777 >/dev/null 2>&1 & sleep 1
     ab stop demo >/dev/null; sleep 1; no "stop ends shells too" pgrep -f 'sleep 77[7]'
     no "stopped server is gone" curl -sS -m 3 http://127.0.0.1:4101/
+    ok "restart starts a stopped box" bash -c 'ab restart demo && until_ok curl -sSf -m 3 http://127.0.0.1:4101/'
     ab grant demo /home/tester/private >/dev/null
     no "remove asks first" ab remove demo
     ok "remove" ab remove demo --yes

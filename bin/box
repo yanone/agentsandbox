@@ -1389,6 +1389,13 @@ def cmd_list(_):
             print(f"  ssh      port {c['ssh']['port']}, keys: {len(c['ssh']['keys'])}{', in use' if connections(n) else ''}")
 
 
+def need_ports(c):
+    taken = open_ports(c)
+    if taken:
+        raise Fail(f"Another program on this computer uses port {taken[0]}. Stop it, or close the port with: "
+                   f"box port {c['name']} remove {taken[0]}")
+
+
 def cmd_start(a):
     c = load_usable(a.name)
     unit = f"agentsandbox@{a.name}.service"
@@ -1396,10 +1403,7 @@ def cmd_start(a):
         c["start"] = [current_folder(c), *command(a)]
     if not c["start"]:
         raise Fail(f"Which command? For example: box start {a.name} npm run dev")
-    taken = open_ports(c)
-    if taken:
-        raise Fail(f"Another program on this computer uses port {taken[0]}. Stop it, or close the port with: "
-                   f"box port {a.name} remove {taken[0]}")
+    need_ports(c)
     if a.command:
         if active(unit):
             end(a.name, unit)
@@ -1435,6 +1439,20 @@ def cmd_stop(a):
     finally:
         open_ssh(load(a.name))
     print(f"Everything in box “{a.name}” is stopped.")
+
+
+def cmd_restart(a):
+    c = load_usable(a.name)
+    if not c["start"]:
+        raise Fail(f"Box “{a.name}” has no command from `box start` that could be started again. "
+                   f"To end everything in it: box stop {a.name}")
+    need_ports(c)  # Before anything is ended.
+    try:
+        stop_box(a.name)
+    finally:
+        open_ssh(load(a.name))
+    a.command = []
+    cmd_start(a)
 
 
 def cmd_run(a):
@@ -1681,6 +1699,7 @@ def main():
     add("start", cmd_start, "keep a command running, also after a reboot; without COMMAND the last one again", box,
         words)
     add("stop", cmd_stop, "stop everything in a box, or one background job", box, job)
+    add("restart", cmd_restart, "end everything in a box, then run the command of `start` again", box)
     add("log", cmd_log, "show blocked and used domains, with the time", box, follow,
         (["--clear"], {"action": "store_true", "help": "forget everything logged so far"}), locked=False)
     add("check", cmd_check, "test from the inside what a box can reach", box, locked=False)

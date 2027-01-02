@@ -35,4 +35,4 @@ tar -xzf "$tmp/$file" -C "$dir" --strip-components=1 --no-same-owner
 chmod -R go-w "$dir"
 ln -sfn "$dir/t3" /usr/local/bin/t3
 if command -v restorecon >/dev/null; then restorecon -R /opt/agentsandbox /usr/local/bin/t3; fi
-echo "Installed T3 Code $version. Restart your boxes to use it."
+echo "Installed T3 Code $version. If an older version is running in a box, restart that box: box restart BOX"
